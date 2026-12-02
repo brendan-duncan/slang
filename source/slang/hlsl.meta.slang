@@ -1387,13 +1387,13 @@ void __wgsl_check_texture_type()
 }
 
 // WGSL's comparison sampling builtins (textureSampleCompare*, textureGatherCompare) take only
-// texture_depth_* textures, so the texture must be declared as a depth texture.
+// texture_depth_* textures. A non-depth texture used for comparison sampling is retyped to its
+// depth flavor by the inferWGSLDepthTextures IR pass, as HLSL allows comparison sampling of
+// ordinary textures.
 [require(wgsl)]
 __generic<let isShadow:int>
 void __wgsl_check_compare_texture()
 {
-    static_assert(isShadow == 1,
-        "WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray");
 }
 
 __generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let isCombined:int, let format:int>
@@ -2816,6 +2816,80 @@ vector<T.Element,4> __spirvImageGatherOffset(
     int component,
     vector<int, Shape.planeDimensions> offset);
 
+// WGSL has no LOD query: compute the level from the screen-space derivatives of the texel coordinate
+// (the D3D/Vulkan formula without anisotropy; matches the DXC->Tint lowering of OpImageQueryLod).
+__generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
+[__readNone]
+float3 __wgslTextureLodSize1D(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t)
+{
+    __target_switch
+    {
+    case wgsl: __intrinsic_asm "vec3<f32>(f32(textureDimensions($0, 0)), 1.0, 1.0)";
+    }
+}
+
+__generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
+[__readNone]
+float3 __wgslTextureLodSize2D(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t)
+{
+    __target_switch
+    {
+    case wgsl: __intrinsic_asm "vec3<f32>(vec2<f32>(textureDimensions($0, 0)), 1.0)";
+    }
+}
+
+__generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
+[__readNone]
+float3 __wgslTextureLodSize3D(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t)
+{
+    __target_switch
+    {
+    case wgsl: __intrinsic_asm "vec3<f32>(textureDimensions($0, 0))";
+    }
+}
+
+__generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
+[__readNone]
+float3 __wgslTextureLodSizeCube(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t)
+{
+    __target_switch
+    {
+    case wgsl: __intrinsic_asm "vec3<f32>(vec2<f32>(textureDimensions($0, 0)).xyx)";
+    }
+}
+
+__generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
+[__readNone]
+float __wgslTextureNumLevels(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t)
+{
+    __target_switch
+    {
+    case wgsl: __intrinsic_asm "f32(textureNumLevels($0))";
+    }
+}
+
+__generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
+[ForceInline]
+float __wgslCalculateLod(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t, vector<float, Shape.dimensions> location, bool clamped)
+{
+    float3 size;
+    if (Shape.flavor == $(SLANG_TEXTURE_CUBE))
+        size = __wgslTextureLodSizeCube(t);
+    else if (Shape.dimensions == 1)
+        size = __wgslTextureLodSize1D(t);
+    else if (Shape.dimensions == 2)
+        size = __wgslTextureLodSize2D(t);
+    else
+        size = __wgslTextureLodSize3D(t);
+    let texel = __vectorReshape<3>(location) * size;
+    let dx = ddx(texel);
+    let dy = ddy(texel);
+    let lod = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-20));
+    if (clamped)
+        return clamp(lod, 0.0, __wgslTextureNumLevels(t) - 1.0);
+    return lod;
+}
+
 // Non-combined texture types specific functions
 
 __generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
@@ -2825,12 +2899,14 @@ extension _Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format>
 
     [__readNone]
     [ForceInline]
-    [require(glsl_hlsl_metal_spirv, texture_querylod)]
+    [require(glsl_hlsl_metal_spirv_wgsl, texture_querylod)]
     float CalculateLevelOfDetail(SamplerState s, TextureCoord location)
     {
         __requireComputeDerivative();
         __target_switch
         {
+        case wgsl:
+            return __wgslCalculateLod(this, location, true);
         case hlsl:
             __intrinsic_asm ".CalculateLevelOfDetail";
         case metal:
@@ -2850,12 +2926,14 @@ extension _Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format>
 
     [__readNone]
     [ForceInline]
-    [require(glsl_hlsl_metal_spirv, texture_querylod)]
+    [require(glsl_hlsl_metal_spirv_wgsl, texture_querylod)]
     float CalculateLevelOfDetailUnclamped(SamplerState s, TextureCoord location)
     {
         __requireComputeDerivative();
         __target_switch
         {
+        case wgsl:
+            return __wgslCalculateLod(this, location, false);
         case hlsl:
             __intrinsic_asm ".CalculateLevelOfDetailUnclamped";
         case metal:
@@ -2875,12 +2953,14 @@ extension _Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format>
 
     [__readNone]
     [ForceInline]
-    [require(glsl_hlsl_metal_spirv, texture_querylod)]
+    [require(glsl_hlsl_metal_spirv_wgsl, texture_querylod)]
     float CalculateLevelOfDetail(SamplerComparisonState s, TextureCoord location)
     {
         __requireComputeDerivative();
         __target_switch
         {
+        case wgsl:
+            return __wgslCalculateLod(this, location, true);
         case hlsl:
             __intrinsic_asm ".CalculateLevelOfDetail";
         case metal:
@@ -2900,12 +2980,14 @@ extension _Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format>
 
     [__readNone]
     [ForceInline]
-    [require(glsl_hlsl_metal_spirv, texture_querylod)]
+    [require(glsl_hlsl_metal_spirv_wgsl, texture_querylod)]
     float CalculateLevelOfDetailUnclamped(SamplerComparisonState s, TextureCoord location)
     {
         __requireComputeDerivative();
         __target_switch
         {
+        case wgsl:
+            return __wgslCalculateLod(this, location, false);
         case hlsl:
             __intrinsic_asm ".CalculateLevelOfDetailUnclamped";
         case metal:
@@ -6035,7 +6117,8 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
                 || Shape.flavor == $(SLANG_TEXTURE_3D)
                 , "WGSL does not support textureStore for Cube textures.");
 
-            // WGSL requires the value type to be always `vec4`
+            // WGSL requires the value type to be always `vec4`. The float branches precede the half
+            // ones: with -min-precision-as-32bit, half has already become float when these are folded.
             if (isArray == 1)
             {
                 if (T is int32_t   || T is int16_t  || T is int8_t)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<i32>($V2)";
@@ -6044,12 +6127,12 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
                 if (T is uint32_t  || T is uint16_t || T is uint8_t) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 0, 0, 1))";
                 if (T is uint32_t2 || T is uint16_t2 || T is uint8_t2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 0, 1))";
                 if (T is uint32_t3 || T is uint16_t3 || T is uint8_t3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 1))";
-                if (T is half)   __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 0, 1))";
-                if (T is half2)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 1))";
-                if (T is half3)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 1))";
                 if (T is float)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 0, 1))";
                 if (T is float2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 1))";
                 if (T is float3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 1))";
+                if (T is half)   __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 0, 1))";
+                if (T is half2)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 1))";
+                if (T is half3)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 1))";
                 __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), $2)";
             }
             if (T is int32_t   || T is int16_t  || T is int8_t)  __intrinsic_asm "textureStore($0, $1, vec4<i32>($2, 0, 0, 1))";
@@ -6058,12 +6141,12 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
             if (T is uint32_t  || T is uint16_t || T is uint8_t) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 0, 0, 1))";
             if (T is uint32_t2 || T is uint16_t2 || T is uint8_t2) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 0, 1))";
             if (T is uint32_t3 || T is uint16_t3 || T is uint8_t3) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 1))";
-            if (T is half)   __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 0, 1))";
-            if (T is half2)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 1))";
-            if (T is half3)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 1))";
             if (T is float)  __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 0, 1))";
             if (T is float2) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 1))";
             if (T is float3) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 1))";
+            if (T is half)   __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 0, 1))";
+            if (T is half2)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 1))";
+            if (T is half3)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 1))";
             __intrinsic_asm "textureStore($0, $1, $2)";
         }
     }
@@ -7689,7 +7772,7 @@ $}
     /// @param value The operand of the atomic operation.
     /// @param original_value The original value at `dest` before the $(op.internalName) operation.
     [ForceInline]
-    [require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+    [require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
     void Interlocked$(op.name)(
         UINT dest,
         UINT value,
@@ -7705,7 +7788,7 @@ $}
     }
 
     [ForceInline]
-    [require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+    [require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
     void Interlocked$(op.name)(
         UINT dest,
         UINT value)
@@ -7732,7 +7815,7 @@ $}
     /// translates to `InterlockedCompareExchange`.
     /// For CUDA, this function maps to `atomicCAS`.
     [ForceInline]
-    [require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+    [require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
     void InterlockedCompareExchange(
         UINT dest,
         UINT compare_value,
@@ -7757,7 +7840,7 @@ $}
     /// translates to `InterlockedCompareStore`.
     /// For CUDA, this function maps to `atomicCAS`.
     [ForceInline]
-    [require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+    [require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
     void InterlockedCompareStore(
         UINT dest,
         UINT compare_value,
@@ -8885,7 +8968,7 @@ float asfloat(int x)
     case spirv: return spirv_asm {
         OpBitcast $$float result $x
     };
-    case wgsl: __intrinsic_asm "bitcast<$TR>($0)";
+    case wgsl: return bit_cast<float>(x);
     case llvm: __intrinsic_asm "%result = bitcast $0 to $TR";
     }
 }
@@ -8904,7 +8987,7 @@ float asfloat(uint x)
     case spirv: return spirv_asm {
         OpBitcast $$float result $x
     };
-    case wgsl: __intrinsic_asm "bitcast<$TR>($0)";
+    case wgsl: return bit_cast<float>(x);
     case llvm: __intrinsic_asm "%result = bitcast $0 to $TR";
     }
 }
@@ -12945,7 +13028,7 @@ $}
 /// @category atomic Atomic functions
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
 void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T dest,  T value)
 {
     __atomic_$(atomicOp.internalCallSuffix)(dest, value);
@@ -12953,7 +13036,7 @@ void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T des
 
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
 void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T dest, T value, out T original_value)
 {
     original_value = __atomic_$(atomicOp.internalCallSuffix)(dest, value);
@@ -12961,7 +13044,7 @@ void Interlocked$(atomicOp.slangCallSuffix)<T:$(atomicOp.interface)>(__ref T des
 
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
 void Interlocked$(atomicOp.slangCallSuffix)(__ref uint dest, int value)
 {
     __atomic_$(atomicOp.internalCallSuffix)(dest, (uint)value);
@@ -12990,7 +13073,7 @@ $}
 /// On CUDA, this function maps to `atomicCAS`.
 /// @category atomic
 [ForceInline]
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
 void InterlockedCompareExchange<T:IAtomicable>(__ref T dest, T compare_value, T value, out T original_value)
 {
     original_value = __atomic_compare_exchange(dest, compare_value, value);
@@ -13044,7 +13127,7 @@ void InterlockedCompareExchangeFloatBitwise(__ref  float dest, float compare_val
 /// @category atomic
 [ForceInline]
 __glsl_version(430)
-[require(cuda_glsl_hlsl_metal_spirv, atomic_glsl_hlsl_cuda_metal)]
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, atomic_glsl_hlsl_cuda_metal)]
 void InterlockedCompareStore<T:IAtomicable>(__ref T dest,  T compare_value,  T value)
 {
     __target_switch
@@ -16000,6 +16083,28 @@ matrix<T, N, M> rsqrt(matrix<T, N, M> x)
     default:
         MATRIX_MAP_UNARY(T, N, M, rsqrt, x);
     }
+}
+
+// HLSL promotes a bool/integer argument of saturate to float (DXC accepts `saturate(a > b)`).
+// Generic over __BuiltinLogicalType so these never match a floating-point T (derivative lookup).
+__generic<B : __BuiltinLogicalType>
+[__readNone]
+[ForceInline]
+float saturate(B x)
+{
+    return saturate(__castIntToFloat<float>(x));
+}
+
+__generic<B : __BuiltinLogicalType, let N : int>
+[__readNone]
+[ForceInline]
+vector<float,N> saturate(vector<B,N> x)
+{
+    vector<float,N> r;
+    [ForceUnroll]
+    for (int i = 0; i < N; i++)
+        r[i] = __castIntToFloat<float>(x[i]);
+    return saturate(r);
 }
 
 /// Clamp value to [0,1] range.

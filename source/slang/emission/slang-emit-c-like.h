@@ -343,6 +343,19 @@ public:
     virtual String generateEntryPointNameImpl(IREntryPointDecoration* entryPointDecor);
 
     String getName(IRInst* inst);
+
+    /// When set, user identifiers (name hints and temporaries) are emitted as short generated names.
+    /// Entry points, intrinsics and builtin variables keep their names.
+    bool m_minifyNames = false;
+    Index m_minifiedNameCounter = 0;
+    /// Occurrence count per name hint, so repeated hints hash to distinct names.
+    Dictionary<String, Index> m_minifiedHintCounts;
+    /// Every minified name handed out so far (hashed and counter-generated alike).
+    HashSet<String> m_minifiedNamesUsed;
+    String _generateMinifiedName();
+    /// Short name derived from a hash of the name hint, so the same declaration gets the same
+    /// name in every variant of a shader, keeping variants alike for compression.
+    String _generateHashedMinifiedName(const UnownedStringSlice& hint);
     String getUnmangledName(IRInst* inst);
 
     void emitSimpleValue(IRInst* inst) { emitSimpleValueImpl(inst); }

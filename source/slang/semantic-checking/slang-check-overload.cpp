@@ -1122,7 +1122,21 @@ bool SemanticsVisitor::TryCheckOverloadCandidateDirections(
     {
         if (doesParamPassingModeIndicateWritableStorage(thisParamInfo->mode))
         {
-            if (context.baseExpr && !context.baseExpr->type.isLeftValue)
+            // An HLSL method is only `inout` on `this` because of -fhlsl-methods-mutating-by-default.
+            // DXC accepts calling such a method on any value (e.g. a function result), so call it on a
+            // temporary copy instead of rejecting the call.
+            const bool isDefaultMutatingHLSLMethod =
+                getSourceLanguage() == SourceLanguage::HLSL &&
+                getOptionSet().getBoolOption(CompilerOptionName::HLSLMethodsMutatingByDefault) &&
+                !funcDeclRef.getDecl()->hasModifier<MutatingAttribute>();
+            if (context.baseExpr && !context.baseExpr->type.isLeftValue && isDefaultMutatingHLSLMethod)
+            {
+                if (context.mode == OverloadResolveContext::Mode::ForReal)
+                {
+                    context.baseExpr = moveToLValueTemp(context.baseExpr);
+                }
+            }
+            else if (context.baseExpr && !context.baseExpr->type.isLeftValue)
             {
                 if (context.mode == OverloadResolveContext::Mode::ForReal)
                 {

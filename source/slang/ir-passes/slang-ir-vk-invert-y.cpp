@@ -117,4 +117,43 @@ void rcpWOfPositionInput(IRModule* module)
         }
     }
 }
+
+// WGSL variant: the fragment position is an entry-point parameter decorated as the `position`
+// builtin (WGSL legalization has already run). Its w is 1/w_clip, as on Vulkan; D3D (and the HLSL
+// that Unity writes) expects w_clip.
+void rcpWOfPositionInputWGSL(IRModule* module)
+{
+    for (auto globalInst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(globalInst);
+        if (!func)
+            continue;
+        auto entryPoint = func->findDecoration<IREntryPointDecoration>();
+        if (!entryPoint || entryPoint->getProfile().getStage() != Stage::Fragment)
+            continue;
+        auto firstBlock = func->getFirstBlock();
+        if (!firstBlock)
+            continue;
+        for (auto param : func->getParams())
+        {
+            auto systemValue = param->findDecoration<IRTargetSystemValueDecoration>();
+            if (!systemValue || systemValue->getSemantic() != toSlice("position") ||
+                !as<IRVectorType>(param->getDataType()))
+                continue;
+            // Collect the existing uses first: the new instructions use the parameter themselves.
+            List<IRUse*> uses;
+            for (auto use = param->firstUse; use; use = use->nextUse)
+            {
+                if (!as<IRDecoration>(use->getUser()))
+                    uses.add(use);
+            }
+            IRBuilder builder(module);
+            builder.setInsertBefore(firstBlock->getFirstOrdinaryInst());
+            auto inverted = _invertWOfVector(builder, param);
+            for (auto use : uses)
+                use->set(inverted);
+        }
+    }
+}
 } // namespace Slang
+

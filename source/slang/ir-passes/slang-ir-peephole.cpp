@@ -1994,7 +1994,10 @@ struct PeepholeContext : InstPassBase
                     IRBuilderSourceLocRAII srcLocRAII(&builder, inst->sourceLoc);
 
                     builder.setInsertBefore(inst);
-                    bool result = left == right;
+                    // `unorm`/`snorm` only describe how a typed resource converts stored values:
+                    // the value type is the same with or without them (see `unorm` in
+                    // core.meta.slang), so `T is float` holds for `unorm float`.
+                    bool result = dropNormAttributes(left) == dropNormAttributes(right);
                     inst->replaceUsesWith(builder.getBoolValue(result));
                     maybeRemoveOldInst(inst);
                     changed = true;

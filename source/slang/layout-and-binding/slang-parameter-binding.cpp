@@ -2069,15 +2069,16 @@ static RefPtr<TypeLayout> processSimpleEntryPointParameter(
                 kEntryPointParameterDirection_Output);
         }
         else if (
-            isSPIRV(context->getTargetRequest()->getTarget()) &&
+            ((isSPIRV(context->getTargetRequest()->getTarget()) && sn == "sv_instanceid") ||
+             (isWGPUTarget(context->getTargetRequest()) &&
+              (sn == "sv_instanceid" || sn == "sv_vertexid"))) &&
             ((state.directionMask & kEntryPointParameterDirection_Input &&
               state.stage == Stage::Fragment) ||
              (state.directionMask & kEntryPointParameterDirection_Output &&
-              state.stage == Stage::Vertex)) &&
-            sn == "sv_instanceid")
+              state.stage == Stage::Vertex)))
         {
             // This fragment-shader-input/vertex-shader-output is effectively not a system semantic
-            // for SPIR-V,
+            // for SPIR-V and WGSL: it is an ordinary interpolant (D3D semantics),
             typeLayout = getSimpleVaryingParameterTypeLayout(
                 context->layoutContext,
                 type,

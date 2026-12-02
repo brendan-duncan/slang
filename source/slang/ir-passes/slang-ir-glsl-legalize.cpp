@@ -1065,6 +1065,30 @@ void createVarLayoutForLegalizedGlobalParam(
     IRVarLayout* varLayout = varLayoutBuilder.build();
     builder->addLayoutDecoration(globalParam, varLayout);
 
+    // Carry the HLSL user semantic onto the global varying so -fspv-reflect can emit it as a
+    // UserSemantic decoration (as DXC does), letting tools identify stage inputs by semantic.
+    if (!globalParam->findDecoration<IRSemanticDecoration>())
+    {
+        if (auto userSemantic = varLayout->findAttr<IRUserSemanticAttr>())
+        {
+            StringBuilder semantic;
+            semantic << String(userSemantic->getName()).toUpper() << userSemantic->getIndex();
+            builder->addSemanticDecoration(globalParam, semantic.getUnownedSlice());
+        }
+        else if (auto systemSemantic = varLayout->findAttr<IRSystemValueSemanticAttr>())
+        {
+            // Fragment colour outputs are system-value semantics (SV_TargetN) that become ordinary
+            // located outputs; keep their semantic too.
+            String name = String(systemSemantic->getName()).toUpper();
+            if (name.startsWith("SV_TARGET"))
+            {
+                StringBuilder semantic;
+                semantic << "SV_TARGET" << bindingIndex; // the location is the render target index
+                builder->addSemanticDecoration(globalParam, semantic.getUnownedSlice());
+            }
+        }
+    }
+
     // Use the innermost interpolation mode, but scan the entire declaration
     // chain for precise. A field may specify nointerpolation while its enclosing
     // output parameter specifies precise; both qualifiers apply to the field.

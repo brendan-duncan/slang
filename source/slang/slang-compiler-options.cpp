@@ -373,6 +373,9 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::EnableExperimentalPasses:
         case CompilerOptionName::EnableExtendedHLSLBackwardsCompatibility:
         case CompilerOptionName::HLSLMethodsMutatingByDefault:
+        case CompilerOptionName::MinPrecisionAs32Bit:
+        case CompilerOptionName::WGSLMinify:
+        case CompilerOptionName::InlineAllFunctions:
         case CompilerOptionName::TrackLiveness:
         case CompilerOptionName::LoopInversion:
         case CompilerOptionName::AllowGLSL:

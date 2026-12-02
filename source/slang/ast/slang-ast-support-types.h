@@ -161,6 +161,10 @@ FIDDLE() namespace Slang
         // TODO: make these conversions not be allowed implicitly in "Slang mode"
         kConversionCost_GeneralConversion = 900,
 
+        // HLSL implicit vector truncation (`float3 v = someFloat4;`, `float f = someFloat4;`).
+        // DXC/FXC accept it with a warning; it ranks below every other implicit conversion.
+        kConversionCost_VectorTruncate = 1500,
+
         // This is the cost of an explicit conversion, which should
         // not actually be performed.
         kConversionCost_Explicit = 90000,

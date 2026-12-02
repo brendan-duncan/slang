@@ -1293,6 +1293,19 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Enable additional backwards-compatibility features for legacy HLSL inputs. See the "
          "user guide's HLSL backwards compatibility section for the supported behavior."},
+        {OptionKind::MinPrecisionAs32Bit,
+         "-min-precision-as-32bit",
+         nullptr,
+         "Compile HLSL minimum-precision types (min16float, min16int, ...) at 32-bit precision, "
+         "as DXC does without -enable-16bit-types. Also lowers half and 16-bit integers to 32 bits."},
+        {OptionKind::WGSLMinify,
+         "-wgsl-minify",
+         nullptr,
+         "Minify emitted WGSL by renaming internal identifiers and removing redundant whitespace."},
+        {OptionKind::InlineAllFunctions,
+         "-inline-all-functions",
+         nullptr,
+         "Inline every ordinary function into its callers before optimization (as DXC does)."},
         {OptionKind::HLSLMethodsMutatingByDefault,
          "-fhlsl-methods-mutating-by-default",
          nullptr,
@@ -3467,6 +3480,9 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
         case OptionKind::EnableExperimentalPasses:
         case OptionKind::EnableExtendedHLSLBackwardsCompatibility:
         case OptionKind::HLSLMethodsMutatingByDefault:
+        case OptionKind::MinPrecisionAs32Bit:
+        case OptionKind::WGSLMinify:
+        case OptionKind::InlineAllFunctions:
         case OptionKind::EnableExperimentalDynamicDispatch:
         case OptionKind::EmitIr:
         case OptionKind::DumpIntermediates:

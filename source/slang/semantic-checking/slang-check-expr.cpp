@@ -159,6 +159,22 @@ Expr* SemanticsVisitor::moveTemp(Expr* const& expr, F const& func)
     return result;
 }
 
+Expr* SemanticsVisitor::moveToLValueTemp(Expr* expr)
+{
+    return moveTemp(
+        expr,
+        [&](DeclRef<VarDeclBase> varDeclRef)
+        {
+            addModifier(varDeclRef.getDecl(), m_astBuilder->create<MutableLocalTempVarModifier>());
+            auto varExpr = m_astBuilder->create<VarExpr>();
+            varExpr->declRef = varDeclRef;
+            varExpr->loc = expr->loc;
+            varExpr->type.type = expr->type.type;
+            varExpr->type.isLeftValue = true;
+            return varExpr;
+        });
+}
+
 /// Execute `func` on a variable with the value of `expr`.
 ///
 /// If `expr` is just a reference to an immutable (or effectively immutable)
@@ -3999,7 +4015,7 @@ Expr* SemanticsVisitor::CheckExpr(Expr* uncheckedExpr)
     return checkedExpr;
 }
 
-static bool _canLValueCoerceScalarType(Type* a, Type* b)
+static bool _canLValueCoerceScalarType(Type* a, Type* b, bool allowArithmeticConversion)
 {
     auto basicTypeA = as<BasicExpressionType>(a);
     auto basicTypeB = as<BasicExpressionType>(b);
@@ -4021,11 +4037,24 @@ static bool _canLValueCoerceScalarType(Type* a, Type* b)
         {
             return true;
         }
+
+        // HLSL (DXC/FXC) allows any arithmetic conversion on an `out`/`inout` argument, with
+        // copy-in/copy-out semantics (e.g. a `float3` passed to an `inout half3`, or a `uint`
+        // passed to a `float` out-parameter of `GetDimensions`). `lowerLValueCast` already routes
+        // non-reinterpretable conversions through a temporary. `bool` converts the same way
+        // (e.g. a `float` field passed to an `inout bool`, as VFX Graph's generated code does).
+        const auto kArithmetic = BaseTypeInfo::Flag::Integer | BaseTypeInfo::Flag::FloatingPoint;
+        const bool aConvertible = (infoA.flags & kArithmetic) || basicTypeA->getBaseType() == BaseType::Bool;
+        const bool bConvertible = (infoB.flags & kArithmetic) || basicTypeB->getBaseType() == BaseType::Bool;
+        if (allowArithmeticConversion && aConvertible && bConvertible)
+        {
+            return true;
+        }
     }
     return false;
 }
 
-static bool _canLValueCoerce(Type* a, Type* b)
+static bool _canLValueCoerce(Type* a, Type* b, bool allowArithmeticConversion)
 {
     // We can *assume* here that if they are coercable, that dimensions of vectors
     // and matrices match. We might want to assert to be sure...
@@ -4036,16 +4065,18 @@ static bool _canLValueCoerce(Type* a, Type* b)
         {
             return _canLValueCoerceScalarType(
                 matA->getElementType(),
-                static_cast<MatrixExpressionType*>(b)->getElementType());
+                static_cast<MatrixExpressionType*>(b)->getElementType(),
+                allowArithmeticConversion);
         }
         else if (auto vecA = as<VectorExpressionType>(a))
         {
             return _canLValueCoerceScalarType(
                 vecA->getScalarType(),
-                static_cast<VectorExpressionType*>(b)->getScalarType());
+                static_cast<VectorExpressionType*>(b)->getScalarType(),
+                allowArithmeticConversion);
         }
     }
-    return _canLValueCoerceScalarType(a, b);
+    return _canLValueCoerceScalarType(a, b, allowArithmeticConversion);
 }
 
 
@@ -4560,7 +4591,8 @@ Expr* SemanticsVisitor::CheckInvokeExprWithCheckedOperands(InvokeExpr* expr)
                                 implicitCastExpr->arguments[0]->type.isLeftValue &&
                                 _canLValueCoerce(
                                     implicitCastExpr->arguments[0]->type,
-                                    implicitCastExpr->type))
+                                    implicitCastExpr->type,
+                                    getSourceLanguage() == SourceLanguage::HLSL))
                             {
                                 // This is to work around issues like
                                 //
@@ -4651,7 +4683,8 @@ Expr* SemanticsVisitor::CheckInvokeExprWithCheckedOperands(InvokeExpr* expr)
                                     }
                                     else if (!_canLValueCoerce(
                                                  implicitCastExpr->arguments[0]->type,
-                                                 implicitCastExpr->type))
+                                                 implicitCastExpr->type,
+                                                 getSourceLanguage() == SourceLanguage::HLSL))
                                     {
                                         // We restict what types can use this mechanism -
                                         // currently int/uint and same sized matrix/vectors of
@@ -4866,6 +4899,30 @@ Type* SemanticsExprVisitor::coerceOperandsOfBuiltinBinaryExpr(
     // Same builtin type on both sides: nothing to coerce.
     if (leftArg->type.type->equals(rightArg->type.type))
         return leftArg->type.type;
+
+    // HLSL: an operator on vectors of different lengths truncates the longer one (DXC warns),
+    // e.g. `float4 + float2` is a `float2` addition. Truncate through the implicit vector
+    // truncation conversion, which emits that warning, then coerce as usual. Without this the
+    // two "vector op scalar" overloads tie and the call is ambiguous.
+    {
+        auto leftVec = as<VectorExpressionType>(leftArg->type.type);
+        auto rightVec = as<VectorExpressionType>(rightArg->type.type);
+        auto leftCount = leftVec ? as<ConstantIntVal>(leftVec->getElementCount()) : nullptr;
+        auto rightCount = rightVec ? as<ConstantIntVal>(rightVec->getElementCount()) : nullptr;
+        if (leftCount && rightCount && leftCount->getValue() != rightCount->getValue())
+        {
+            bool truncateLeft = leftCount->getValue() > rightCount->getValue();
+            Expr*& longer = truncateLeft ? leftArg : rightArg;
+            auto target = m_astBuilder->getVectorType(
+                (truncateLeft ? leftVec : rightVec)->getElementType(),
+                truncateLeft ? rightCount : leftCount);
+            auto truncated = coerce(CoercionSite::Argument, target, longer, getSink());
+            if (IsErrorExpr(truncated))
+                return nullptr;
+            longer = truncated;
+            return coerceOperandsOfBuiltinBinaryExpr(leftArg, rightArg, outLeftArg, outRightArg);
+        }
+    }
 
     // The broadcast result type with the common element base, matching the candidate overload
     // resolution would have selected. Null => not a fast-pathable pair of builtin numeric

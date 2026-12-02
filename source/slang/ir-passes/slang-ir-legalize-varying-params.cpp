@@ -2938,6 +2938,11 @@ protected:
     virtual UnownedStringSlice getUserSemanticNameSlice(String& loweredName, bool isUserSemantic)
         const = 0;
 
+    /// Whether a packed vertex-stage input takes its location from the parameter layout's varying
+    /// offset even when it has a user semantic. Locations derived from semantics are renumbered to
+    /// resolve collisions, so they can disagree with the layout that reflection reports.
+    virtual bool useLayoutLocationForVertexInputs() const { return false; }
+
     /// Mark the field that holds a fragment shader's non-struct return value as color output
     /// `targetIndex` (`SV_Target<targetIndex>`).
     virtual void addFragmentShaderReturnValueDecoration(
@@ -3447,7 +3452,23 @@ private:
             if (auto varyingInOffsetAttr =
                     paramVarLayout->findOffsetAttr(LayoutResourceKind::VaryingInput))
             {
-                if (!key->findDecoration<IRSemanticDecoration>() &&
+                if (isGeometryStage && useLayoutLocationForVertexInputs())
+                {
+                    // Replace any semantic with the layout location (see the hook's comment).
+                    List<IRDecoration*> semantics;
+                    for (auto decoration : key->getDecorations())
+                    {
+                        if (as<IRSemanticDecoration>(decoration))
+                            semantics.add(decoration);
+                    }
+                    for (auto decoration : semantics)
+                        decoration->removeAndDeallocate();
+                    builder.addSemanticDecoration(
+                        key,
+                        toSlice("_slang_attr"),
+                        (int)varyingInOffsetAttr->getOffset());
+                }
+                else if (!key->findDecoration<IRSemanticDecoration>() &&
                     !paramVarLayout->findAttr<IRSemanticAttr>())
                 {
                     // If the parameter doesn't have a semantic, we need to add one for semantic
@@ -3602,6 +3623,9 @@ private:
         // Whom node maps to inside target flatStruct
         IRStructField* targetMapping;
 
+        // For a fixed-size array of scalars/vectors, the flat-struct field of each element.
+        List<IRStructField*> elementMappings;
+
         auto begin() { return members.begin(); }
         auto end() { return members.end(); }
 
@@ -3639,6 +3663,37 @@ private:
                     continue;
                 }
 
+                // A varying array is split into one flat field per element.
+                if (field.elementMappings.getCount())
+                {
+                    for (Index i = 0; i < field.elementMappings.getCount(); i++)
+                    {
+                        auto flatMember =
+                            _emitFieldAccess(builder, flatVal, field.elementMappings[i]->getKey());
+                        auto index = builder.getIntValue(builder.getIntType(), i);
+                        IRInst* dst = nullptr;
+                        IRInst* src = nullptr;
+                        if constexpr (copyOptions == (int)CopyOptions::FlatStructIntoStruct)
+                        {
+                            dst = builder.emitElementAddress(structMember, index);
+                            src = flatMember;
+                            if (as<IRPtrTypeBase>(flatVal->getDataType()))
+                                src = builder.emitLoad(src);
+                        }
+                        else
+                        {
+                            dst = flatMember;
+                            if (as<IRPtrTypeBase>(structVal->getDataType()))
+                                src = builder.emitLoad(builder.emitElementAddress(structMember, index));
+                            else
+                                src = builder.emitElementExtract(structMember, index);
+                        }
+                        SLANG_RELEASE_ASSERT(as<IRPtrTypeBase>(dst->getDataType()));
+                        builder.emitStore(dst, src);
+                    }
+                    continue;
+                }
+
                 auto flatField = field.getMapping();
                 SLANG_ASSERT(flatField);
                 auto flatMember = _emitFieldAccess(builder, flatVal, flatField->getKey());
@@ -3671,6 +3726,7 @@ private:
         MapStructToFlatStruct& operator[](IRStructField* member) { return getMember(member); }
 
         void setMapping(IRStructField* newTargetMapping) { targetMapping = newTargetMapping; }
+        void addElementMapping(IRStructField* field) { elementMappings.add(field); }
         // Get 'MapStructToFlatStruct' that is a child of 'parent'.
         // Return nullptr if no member is mapped to 'parent'
         IRStructField* getMapping() { return targetMapping; }
@@ -3706,6 +3762,20 @@ private:
             }
         }
     };
+
+    // A fixed-size array of scalars/vectors used as a varying (`float4 offset[3] : TEXCOORD1`).
+    // WGSL cannot put @location on an array, so such a field is split into one field per element
+    // with consecutive semantic indices and varying offsets, as D3D and SPIR-V lay it out.
+    static IRArrayType* getVaryingArrayInfo(IRType* type)
+    {
+        auto arrayType = as<IRArrayType>(type);
+        if (!arrayType || !as<IRIntLit>(arrayType->getElementCount()))
+            return nullptr;
+        auto element = arrayType->getElementType();
+        if (!as<IRBasicType>(element) && !as<IRVectorType>(element))
+            return nullptr;
+        return arrayType;
+    }
 
     IRStructType* _flattenNestedStructs(
         IRBuilder& builder,
@@ -3774,6 +3844,47 @@ private:
                 continue;
             }
 
+            // Varying arrays: one flat field per element.
+            if (auto arrayType = getVaryingArrayInfo(oldField->getFieldType()))
+            {
+                const IRIntegerValue count = getIntVal(arrayType->getElementCount());
+                for (IRIntegerValue i = 0; i < count; i++)
+                {
+                    auto newKey = builder.createStructKey();
+                    if (auto nameHint = oldKey->findDecoration<IRNameHintDecoration>())
+                    {
+                        StringBuilder name;
+                        name << nameHint->getName() << "_" << i;
+                        builder.addNameHintDecoration(newKey, name.getUnownedSlice());
+                    }
+                    auto newField = builder.createStructField(dst, newKey, arrayType->getElementType());
+                    if (fieldSemanticDecoration)
+                        builder.addSemanticDecoration(
+                            newKey,
+                            fieldSemanticDecoration->getSemanticName(),
+                            fieldSemanticDecoration->getSemanticIndex() + int(i));
+                    if (fieldLayout)
+                    {
+                        IRLayout* oldLayout = fieldLayout->getLayout();
+                        List<IRInst*> instToCopy;
+                        for (UInt op = 0; op < oldLayout->getOperandCount(); op++)
+                        {
+                            auto operand = oldLayout->getOperand(op);
+                            if (auto offsetAttr = as<IRVarOffsetAttr>(operand))
+                                instToCopy.add(builder.getVarOffsetAttr(
+                                    offsetAttr->getResourceKind(),
+                                    offsetAttr->getOffset() + UInt(i),
+                                    offsetAttr->getSpace()));
+                            else if (as<IRUserSemanticAttr>(operand) || as<IRStageAttr>(operand))
+                                instToCopy.add(operand);
+                        }
+                        builder.addLayoutDecoration(newKey, builder.getVarLayout(instToCopy));
+                    }
+                    fieldMappingNode.addElementMapping(newField);
+                }
+                continue;
+            }
+
             // step 3a
             auto newKey = builder.createStructKey();
             flattenNestedStructsTransferKeyDecorations(newKey, oldKey);
@@ -3823,7 +3934,7 @@ private:
         bool hasStructTypeMembers = false;
         for (auto field : src->getFields())
         {
-            if (as<IRStructType>(field->getFieldType()))
+            if (as<IRStructType>(field->getFieldType()) || getVaryingArrayInfo(field->getFieldType()))
             {
                 hasStructTypeMembers = true;
                 break;
@@ -5152,6 +5263,8 @@ public:
     }
 
 protected:
+    bool useLayoutLocationForVertexInputs() const SLANG_OVERRIDE { return true; }
+
     SystemValueInfo getSystemValueInfo(
         String inSemanticName,
         String* optionalSemanticIndex,
@@ -5468,6 +5581,21 @@ protected:
                 systemValWorkItems.add(std::move(maybeWorkItem.value()));
         }
 
+        // A fragment-stage SV_InstanceID/SV_VertexID is an interpolant written by the vertex
+        // stage (it was given a varying location during parameter binding), not a builtin.
+        if (entryPoint.entryPointDecor->getProfile().getStage() == Stage::Fragment)
+        {
+            List<SystemValLegalizationWorkItem> kept;
+            for (auto& item : systemValWorkItems)
+            {
+                auto name = item.attrName.getUnownedSlice();
+                if (!name.caseInsensitiveEquals(toSlice("sv_instanceid")) &&
+                    !name.caseInsensitiveEquals(toSlice("sv_vertexid")))
+                    kept.add(item);
+            }
+            systemValWorkItems = _Move(kept);
+        }
+
         return systemValWorkItems;
     }
 
@@ -5584,11 +5712,99 @@ void legalizeEntryPointVaryingParamsForMetal(
     context.legalizeEntryPoints(entryPoints);
 }
 
+// In HLSL, `SV_InstanceID` and `SV_VertexID` are system values only as vertex-stage inputs. On a
+// vertex output or a fragment input (Unity passes the instance ID down this way) they are ordinary
+// interpolants, which WGSL must declare with @location, not @builtin(instance_index). Rename such
+// semantics to a user semantic so they are legalized like any other varying.
+static void demoteInterstageSystemValueSemantic(IRBuilder& builder, IRInst* inst)
+{
+    // An inst can carry the same semantic decoration more than once; replace all of them.
+    List<IRSemanticDecoration*> toRemove;
+    const char* demoted = nullptr;
+    for (auto decoration : inst->getDecorations())
+    {
+        auto semantic = as<IRSemanticDecoration>(decoration);
+        if (!semantic)
+            continue;
+        auto name = semantic->getSemanticName();
+        if (name.caseInsensitiveEquals(toSlice("sv_instanceid")))
+            demoted = "SLANG_INTERSTAGE_INSTANCEID";
+        else if (name.caseInsensitiveEquals(toSlice("sv_vertexid")))
+            demoted = "SLANG_INTERSTAGE_VERTEXID";
+        else
+            continue;
+        toRemove.add(semantic);
+    }
+    if (!demoted)
+        return;
+    for (auto semantic : toRemove)
+        semantic->removeAndDeallocate();
+    builder.addSemanticDecoration(inst, UnownedStringSlice(demoted), 0);
+}
+
+static void demoteInterstageSystemValueSemantics(IRBuilder& builder, IRType* type, HashSet<IRType*>& visited)
+{
+    auto structType = as<IRStructType>(type);
+    if (!structType || !visited.add(structType))
+        return;
+    for (auto field : structType->getFields())
+    {
+        demoteInterstageSystemValueSemantic(builder, field->getKey());
+        demoteInterstageSystemValueSemantics(builder, field->getFieldType(), visited);
+    }
+}
+
 void legalizeEntryPointVaryingParamsForWGSL(
     IRModule* module,
     DiagnosticSink* sink,
     List<EntryPointInfo>& entryPoints)
 {
+    {
+        IRBuilder builder(module);
+        HashSet<IRType*> visited;
+        for (auto& e : entryPoints)
+        {
+            const auto stage = e.entryPointDecor->getProfile().getStage();
+            if (stage == Stage::Vertex)
+            {
+                demoteInterstageSystemValueSemantics(builder, e.entryPointFunc->getResultType(), visited);
+                for (auto param : e.entryPointFunc->getParams())
+                {
+                    if (auto outType = as<IROutParamTypeBase>(param->getFullType()))
+                        demoteInterstageSystemValueSemantics(builder, outType->getValueType(), visited);
+                }
+            }
+            else if (stage == Stage::Fragment)
+            {
+                for (auto param : e.entryPointFunc->getParams())
+                {
+                    demoteInterstageSystemValueSemantic(builder, param);
+                    auto type = param->getFullType();
+                    if (auto ptr = as<IRPtrTypeBase>(type))
+                        type = ptr->getValueType();
+                    demoteInterstageSystemValueSemantics(builder, type, visited);
+                }
+            }
+        }
+    }
+
+    // WGSL fragment outputs are @location fields of the return value, and the WGSL legalization
+    // only maps `SV_TargetN` on struct fields. Fold fragment `out` parameters (HLSL's
+    // `out float4 c : SV_Target0`) into a return struct first, as Metal does.
+    // Vertex `out` parameters (Shader Graph's MotionVectors pass writes `out PackedVaryings` and
+    // `out PackedMotionVectorPassVaryings`) are folded the same way; a vertex shader that already
+    // returns its outputs is left alone.
+    for (auto& e : entryPoints)
+    {
+        const auto stage = e.entryPointDecor->getProfile().getStage();
+        if (stage == Stage::Fragment)
+            legalizeShaderOutputParamsForMetal(sink, e, stage);
+        else if (stage == Stage::Vertex &&
+                 anyOf(
+                     e.entryPointFunc->getParams(),
+                     [](auto param) { return as<IROutParamTypeBase>(param->getFullType()); }))
+            legalizeShaderOutputParamsForMetal(sink, e, stage);
+    }
     LegalizeWGSLEntryPointContext context(module, sink);
     context.legalizeEntryPoints(entryPoints);
 }

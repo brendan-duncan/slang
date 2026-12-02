@@ -1376,6 +1376,22 @@ typedef uint32_t SlangSizeT;
         // host code, such as a function with the `CudaHost` attribute, fails with this option.
         ValidateWithDownstreamCompiler = 165,
 
+        // `bool`: Compile HLSL minimum-precision types (`min16float`, `min10float`, `min16int`,
+        // `min12int`, `min16uint`) at 32-bit precision, as DXC does when 16-bit types are not
+        // enabled. The types stay distinct from `float`/`int`/`uint` for overload resolution and
+        // are lowered to 32-bit after linking. Also lowers any other `half`/16-bit integer to 32
+        // bits, for targets (such as WGSL without `enable f16`) where those are unavailable.
+        MinPrecisionAs32Bit = 166,
+
+        // `bool`: Minify emitted WGSL: rename non-interface identifiers to short names and drop
+        // redundant whitespace. Entry-point names, bindings and interface locations are preserved.
+        WGSLMinify = 167,
+
+        // `bool`: Inline every ordinary function into its callers before optimization, as DXC does.
+        // Lets constant folding and dead-code elimination see through call boundaries, at the cost
+        // of duplicating code for functions with many call sites. Experimental, size-oriented.
+        InlineAllFunctions = 168,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,

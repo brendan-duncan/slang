@@ -263,6 +263,14 @@ class LocalTempVarModifier : public Modifier
     FIDDLE(...)
 };
 
+// Marks a local temporary that must be lowered to a mutable variable (an HLSL default-mutating
+// method called on a non-l-value receiver mutates a copy).
+FIDDLE()
+class MutableLocalTempVarModifier : public Modifier
+{
+    FIDDLE(...)
+};
+
 // Marks a `VarDecl` whose existential type has been opened directly
 // (i.e. `maybeMoveTemp` reused the variable instead of creating a temporary).
 // If the variable is later reassigned, the opened existential type identity

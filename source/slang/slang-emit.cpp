@@ -99,6 +99,11 @@
 #include "slang/ir-passes/slang-ir-lower-dynamic-resource-heap.h"
 #include "slang/ir-passes/slang-ir-lower-enum-type.h"
 #include "slang/ir-passes/slang-ir-lower-generate-and-map-composite.h"
+#include "slang/ir-passes/slang-ir-lower-min-precision.h"
+#include "slang/ir-passes/slang-ir-wgsl-infer-depth-textures.h"
+#include "slang/ir-passes/slang-ir-wgsl-infer-storage-texture-access.h"
+#include "slang/ir-passes/slang-ir-wgsl-legalize-atomics.h"
+#include "slang/ir-passes/slang-ir-remove-unused-resource-params.h"
 #include "slang/ir-passes/slang-ir-lower-glsl-ssbo-types.h"
 #include "slang/ir-passes/slang-ir-lower-l-value-cast.h"
 #include "slang/ir-passes/slang-ir-lower-matrix-swizzle-store.h"
@@ -729,6 +734,322 @@ void calcRequiredLoweringPassSet(
             codeGenContext,
             child);
     }
+}
+
+// Marks every ordinary function [ForceInline] so the next performForceInlining inlines it into its
+// callers. Entry points, target intrinsics, `__intrinsic_asm` wrappers and [noinline] functions are
+// left alone; HLSL forbids recursion, and directly recursive functions are skipped regardless.
+static void markAllFunctionsForceInline(IRModule* module)
+{
+    IRBuilder builder(module);
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func || !func->getFirstBlock())
+            continue;
+        if (func->findDecoration<IREntryPointDecoration>() ||
+            func->findDecoration<IRTargetIntrinsicDecoration>() ||
+            func->findDecoration<IRNoInlineDecoration>() ||
+            func->findDecoration<IRForceInlineDecoration>())
+            continue;
+        bool skip = false;
+        for (auto block : func->getBlocks())
+        {
+            if (as<IRGenericAsm>(block->getTerminator()))
+            {
+                skip = true;
+                break;
+            }
+            for (auto child : block->getChildren())
+            {
+                auto call = as<IRCall>(child);
+                if (call && call->getCallee() == func)
+                {
+                    skip = true;
+                    break;
+                }
+            }
+            if (skip)
+                break;
+        }
+        if (!skip)
+            builder.addForceInlineDecoration(func);
+    }
+}
+
+// Returns true if every use of `addr` (through field/element addresses) is the destination of a store.
+static bool isOnlyStoredTo(IRInst* addr, List<IRInst*>& outStores, List<IRInst*>& outAddresses)
+{
+    for (auto use = addr->firstUse; use; use = use->nextUse)
+    {
+        auto user = use->getUser();
+        switch (user->getOp())
+        {
+        case kIROp_Store:
+            if (use != user->getOperands())
+                return false;
+            outStores.add(user);
+            break;
+        case kIROp_FieldAddress:
+        case kIROp_GetElementPtr:
+            if (use != user->getOperands())
+                return false;
+            outAddresses.add(user);
+            if (!isOnlyStoredTo(user, outStores, outAddresses))
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+// A module-scope private variable that is written but never read still keeps the values written to
+// it alive, and with them any uniform those values were loaded from. Slang's SPIR-V back end drops
+// such stores, so WGSL would bind resources the SPIR-V does not (e.g. Unity's instancing setup
+// writes `unity_InstanceID` from a cbuffer in fragment shaders that never read it). Remove them.
+static void removeWriteOnlyWGSLGlobals(IRModule* module)
+{
+    List<IRInst*> deadVars;
+    List<IRInst*> deadInsts;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto globalVar = as<IRGlobalVar>(inst);
+        if (!globalVar || as<IRGroupSharedRate>(globalVar->getRate()))
+            continue;
+        auto ptrType = as<IRPtrTypeBase>(globalVar->getDataType());
+        if (!ptrType ||
+            (ptrType->hasAddressSpace() && ptrType->getAddressSpace() != AddressSpace::ThreadLocal))
+            continue;
+        List<IRInst*> stores;
+        List<IRInst*> addresses;
+        if (!isOnlyStoredTo(globalVar, stores, addresses))
+            continue;
+        deadInsts.addRange(stores);
+        for (Index i = addresses.getCount(); i > 0; --i)
+            deadInsts.add(addresses[i - 1]);
+        deadVars.add(globalVar);
+    }
+    if (deadVars.getCount() == 0)
+        return;
+
+    List<IRInst*> usedParams;
+    for (auto inst : module->getGlobalInsts())
+    {
+        if (as<IRGlobalParam>(inst) && inst->hasUses())
+            usedParams.add(inst);
+    }
+
+    for (auto inst : deadInsts)
+        inst->removeAndDeallocate();
+    for (auto var : deadVars)
+        var->removeAndDeallocate();
+
+    // Drop the loads that fed the removed stores, then the resources only those loads referenced.
+    eliminateDeadCode(module);
+
+    // A value that fed a removed store may have gone through a local variable that is now never
+    // read, e.g. Unity's DOTS instancing setup `t = metadata ? load(instanceData) : cbuffer.x;
+    // unity_DOTS_Sampled_X = t;`. Remove such store-only locals too, to a fixed point, so that their
+    // loads, and the resources behind them, also go away.
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        List<IRInst*> localVars;
+        for (auto inst : module->getGlobalInsts())
+        {
+            auto func = as<IRGlobalValueWithCode>(inst);
+            if (!func)
+                continue;
+            for (auto block : func->getBlocks())
+            {
+                for (auto child : block->getChildren())
+                {
+                    if (as<IRVar>(child))
+                        localVars.add(child);
+                }
+            }
+        }
+        for (auto var : localVars)
+        {
+            List<IRInst*> stores;
+            List<IRInst*> addresses;
+            if (!isOnlyStoredTo(var, stores, addresses))
+                continue;
+            for (auto store : stores)
+                store->removeAndDeallocate();
+            for (Index i = addresses.getCount(); i > 0; --i)
+                addresses[i - 1]->removeAndDeallocate();
+            var->removeAndDeallocate();
+            changed = true;
+        }
+
+        // The `if (metadata & bit)` around such a store is now empty on both sides: branch straight
+        // to its merge block, so the condition (and the uniform it reads) dies as well.
+        auto jumpsStraightTo = [](IRBlock* block, IRBlock* target)
+        {
+            if (block == target)
+                return true;
+            auto branch = as<IRUnconditionalBranch>(block->getTerminator());
+            return branch && branch->getTargetBlock() == target && branch->getArgCount() == 0 &&
+                   block->getFirstParam() == nullptr && block->getFirstOrdinaryInst() == branch;
+        };
+        List<IRIfElse*> emptyIfs;
+        for (auto inst : module->getGlobalInsts())
+        {
+            auto func = as<IRGlobalValueWithCode>(inst);
+            if (!func)
+                continue;
+            for (auto block : func->getBlocks())
+            {
+                auto ifElse = as<IRIfElse>(block->getTerminator());
+                if (ifElse && jumpsStraightTo(ifElse->getTrueBlock(), ifElse->getAfterBlock()) &&
+                    jumpsStraightTo(ifElse->getFalseBlock(), ifElse->getAfterBlock()))
+                    emptyIfs.add(ifElse);
+            }
+        }
+        for (auto ifElse : emptyIfs)
+        {
+            IRBuilder builder(module);
+            builder.setInsertBefore(ifElse);
+            builder.emitBranch(ifElse->getAfterBlock());
+            ifElse->removeAndDeallocate();
+            changed = true;
+        }
+        if (changed)
+            eliminateDeadCode(module);
+    }
+
+    for (auto param : usedParams)
+    {
+        if (!param->hasUses())
+            param->removeAndDeallocate();
+    }
+}
+
+// WebGPU requires every vertex input the shader declares to be supplied by the pipeline's vertex
+// state. Slang's SPIR-V back end drops unread stage inputs, its WGSL back end kept them in the input
+// struct; drop any vertex-input struct field that no instruction reads.
+static void removeUnusedWGSLVertexInputs(IRModule* module)
+{
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        auto entryPoint = func->findDecoration<IREntryPointDecoration>();
+        if (!entryPoint || entryPoint->getProfile().getStage() != Stage::Vertex)
+            continue;
+        List<IRParam*> emptyParams;
+        for (auto param : func->getParams())
+        {
+            auto structType = as<IRStructType>(param->getDataType());
+            if (!structType)
+                continue;
+            List<IRStructField*> unused;
+            for (auto field : structType->getFields())
+            {
+                bool used = false;
+                for (auto use = field->getKey()->firstUse; use; use = use->nextUse)
+                {
+                    // Only instructions in a function body read the field; type and layout
+                    // metadata (fields, decorations, layout attributes) also reference keys.
+                    if (as<IRBlock>(use->getUser()->getParent()))
+                    {
+                        used = true;
+                        break;
+                    }
+                }
+                if (!used)
+                    unused.add(field);
+            }
+            for (auto field : unused)
+                field->removeAndDeallocate();
+            // WGSL rejects an empty struct, so a vertex shader that reads no attributes (only
+            // builtins such as SV_VertexID) drops the parameter.
+            bool hasFields = false;
+            for (auto field : structType->getFields())
+            {
+                SLANG_UNUSED(field);
+                hasFields = true;
+                break;
+            }
+            if (!hasFields)
+                emptyParams.add(param);
+        }
+        if (emptyParams.getCount() == 0)
+            continue;
+        IRBuilder builder(module);
+        builder.setInsertBefore(func->getFirstBlock()->getFirstOrdinaryInst());
+        for (auto param : emptyParams)
+        {
+            if (param->hasUses())
+                param->replaceUsesWith(builder.emitDefaultConstruct(param->getDataType()));
+            param->removeAndDeallocate();
+        }
+        fixUpFuncType(func);
+    }
+}
+
+// Removes comments and every whitespace run that is not needed to separate tokens. A single space
+// is kept between two word characters, and between punctuation that would otherwise fuse into a
+// different token (e.g. `- -` -> `--`, `> =` -> `>=`, `/ /` -> a comment).
+static String minifyWGSLWhitespace(UnownedStringSlice text)
+{
+    auto isWordChar = [](char c)
+    { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'; };
+    auto wouldFuse = [&](char a, char b)
+    {
+        if (isWordChar(a) && isWordChar(b))
+            return true;
+        static const char* const kPairs[] = {"--", "++", "->", "<=", ">=", "==", "!=", "&&", "||",
+                                             "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
+                                             "^=", "//", "/*", "*/"};
+        for (auto pair : kPairs)
+        {
+            if (pair[0] == a && pair[1] == b)
+                return true;
+        }
+        return false;
+    };
+
+    StringBuilder sb;
+    const char* p = text.begin();
+    const char* end = text.end();
+    bool pendingSpace = false;
+    while (p < end)
+    {
+        char c = *p;
+        if (c == '/' && p + 1 < end && p[1] == '/')
+        {
+            while (p < end && *p != '\n')
+                p++;
+            pendingSpace = true;
+            continue;
+        }
+        if (c == '/' && p + 1 < end && p[1] == '*')
+        {
+            p += 2;
+            while (p + 1 < end && !(p[0] == '*' && p[1] == '/'))
+                p++;
+            p = (p + 1 < end) ? p + 2 : end;
+            pendingSpace = true;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+        {
+            pendingSpace = true;
+            p++;
+            continue;
+        }
+        if (pendingSpace && sb.getLength() > 0 && wouldFuse(sb[sb.getLength() - 1], c))
+            sb.appendChar(' ');
+        pendingSpace = false;
+        sb.appendChar(c);
+        p++;
+    }
+    return sb.produceString();
 }
 
 bool checkStaticAssert(IRInst* inst, DiagnosticSink* sink)
@@ -1605,6 +1926,11 @@ Result linkAndOptimizeIR(
     if (requiredLoweringPassSet.enumType)
         SLANG_PASS(lowerEnumType, sink);
 
+    // Compile minimum-precision (and other 16-bit) types at 32 bits. Runs before specialization
+    // so that no 16-bit type survives into later, target-specific legalization.
+    if (targetRequest->getOptionSet().getBoolOption(CompilerOptionName::MinPrecisionAs32Bit))
+        SLANG_PASS(lowerMinPrecisionTypes);
+
     IRSimplificationOptions defaultIRSimplificationOptions =
         IRSimplificationOptions::getDefault(targetProgram);
     IRSimplificationOptions fastIRSimplificationOptions =
@@ -2016,6 +2342,10 @@ Result linkAndOptimizeIR(
     default:
         SLANG_PASS(lowerCooperativeVectors, sink);
     }
+
+    // Optionally treat every ordinary function as [ForceInline] (DXC-style full inlining).
+    if (targetRequest->getOptionSet().getBoolOption(CompilerOptionName::InlineAllFunctions))
+        SLANG_PASS(markAllFunctionsForceInline);
 
     // Inline calls to any functions marked with [__unsafeInlineEarly] or [ForceInline].
     SLANG_PASS(performForceInlining);
@@ -2607,7 +2937,23 @@ Result linkAndOptimizeIR(
         {
             // WGSL, like GLSL and SPIR-V, requires an integer `switch` selector.
             SLANG_PASS(legalizeBoolSwitchForTargetsRequiringIntSwitch);
+            // HLSL compares against ordinary textures; WGSL requires texture_depth_* there.
+            SLANG_PASS(inferWGSLDepthTextures);
+            // Swizzled/partial storage-texel stores (`tex[p].xy = v`, `tex[p].rgba = v`) become
+            // textureLoad/textureStore. Before access inference, which classifies those.
+            SLANG_PASS(legalizeImageSubscript, targetRequest, sink);
+            // HLSL RWTexture is read_write; WGSL allows that for few formats. Never-read => write.
+            SLANG_PASS(inferWGSLStorageTextureAccess);
+            // Also run while the IR is still in SSA form: once phis are eliminated, the values that
+            // fed a removed store sit in variables shared with live values, and their loads (and
+            // the uniforms behind them) can no longer be removed. It runs again after the final
+            // simplifications, which can leave more globals write-only.
+            SLANG_PASS(removeWriteOnlyWGSLGlobals);
+            SLANG_PASS(legalizeWGSLAtomics);
             SLANG_PASS(legalizeIRForWGSL, targetProgram, sink);
+            if (targetProgram->getOptionSet().getBoolOption(
+                    CompilerOptionName::VulkanUseDxPositionW))
+                SLANG_PASS(rcpWOfPositionInputWGSL);
         }
         break;
 
@@ -3163,6 +3509,18 @@ Result linkAndOptimizeIR(
                 return SLANG_FAIL;
         }
     }
+    // Keep SPIR-V and WGSL agreeing on which resources are bound (see the pass header).
+    switch (target)
+    {
+    case CodeGenTarget::SPIRV:
+    case CodeGenTarget::SPIRVAssembly:
+    case CodeGenTarget::WGSL:
+        SLANG_PASS(removeUnusedResourceParams);
+        break;
+    default:
+        break;
+    }
+
     SLANG_PASS(collectMetadata, targetProgram, *metadata);
 
     // We check D3D and Metal resource locals after all passes that can create mutable storage.
@@ -3331,6 +3689,12 @@ SlangResult CodeGenContext::emitEntryPointsSourceFromIR(ComPtr<IArtifact>& outAr
         // Perform final simplifications to help emit logic to generate more compact code.
         simplifyForEmit(irModule, targetRequest);
 
+        if (target == CodeGenTarget::WGSL)
+        {
+            removeWriteOnlyWGSLGlobals(irModule);
+            removeUnusedWGSLVertexInputs(irModule);
+        }
+
         metadata = linkedIR.metadata;
 
         // After all of the required optimization and legalization
@@ -3406,6 +3770,12 @@ SlangResult CodeGenContext::emitEntryPointsSourceFromIR(ComPtr<IArtifact>& outAr
     finalResult.append(code);
 
     finalResult.append(sourceWriter.getContentAndClear());
+
+    if (target == CodeGenTarget::WGSL &&
+        targetRequest->getOptionSet().getBoolOption(CompilerOptionName::WGSLMinify))
+    {
+        finalResult = minifyWGSLWhitespace(finalResult.getUnownedSlice());
+    }
 
     // Write out the result
 

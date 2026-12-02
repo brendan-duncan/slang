@@ -2284,6 +2284,48 @@ struct LoweredElementTypeContext
             return;
         auto matrixType = as<IRMatrixType>(matrixTypeInfo->originalType);
         auto colCount = getIntVal(matrixType->getColumnCount());
+
+        // A matrix lowered to a native (transposed) storage matrix has no storage struct to address
+        // into: read the whole matrix through its conversion and extract the row/element. Such
+        // matrices only live in read-only uniform buffers, so there are no stores.
+        if (!matrixTypeInfo->loweredInnerStructKey)
+        {
+            auto toLogical = matrixTypeInfo->convertLoweredToOriginal;
+            auto loadRow = [&](IRInst* insertBefore)
+            {
+                builder.setInsertBefore(insertBefore);
+                auto value = toLogical.apply(builder, matrixType, storageBase);
+                return builder.emitElementExtract(value, majorGEP->getIndex());
+            };
+            traverseUses(
+                majorAddr,
+                [&](IRUse* use)
+                {
+                    auto user = use->getUser();
+                    if (user->getOp() == kIROp_Load)
+                    {
+                        auto row = loadRow(user);
+                        user->replaceUsesWith(row);
+                        user->removeAndDeallocate();
+                    }
+                    else if (auto minorGEP = as<IRGetElementPtr>(user))
+                    {
+                        traverseUses(
+                            minorGEP,
+                            [&](IRUse* elementUse)
+                            {
+                                auto elementUser = elementUse->getUser();
+                                if (elementUser->getOp() != kIROp_Load)
+                                    return;
+                                auto row = loadRow(elementUser);
+                                auto element = builder.emitElementExtract(row, minorGEP->getIndex());
+                                elementUser->replaceUsesWith(element);
+                                elementUser->removeAndDeallocate();
+                            });
+                    }
+                });
+            return;
+        }
         // On Metal, matrices in device buffers are stored as arrays of *packed*
         // vectors rather than ordinary vectors, so whole-row loads/stores need
         // a conversion between the row vector and its packed-vector storage.
@@ -3428,6 +3470,123 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
     virtual bool shouldTranslateArrayElementTo16ByteAlignedVectorForConstantBuffer() override
     {
         return true;
+    }
+
+    // A column-major f32 `matrix<R,C>` is stored as C column vectors of R elements. That is exactly
+    // WGSL's native `matCxR` (C columns of vecR) whenever the column stride matches; in uniform
+    // buffers (std140) that is R >= 3 (16-byte columns). Slang represents the logical matrix as
+    // WGSL `matRxC`, so a load is a single `transpose()`, instead of the default storage struct of
+    // vectors that is rebuilt element by element at every use.
+    IRFunc* getTransposeIntrinsic(IRBuilder& builder, IRType* fromType, IRType* toType)
+    {
+        auto func = builder.createFunc();
+        builder.setDataType(func, builder.getFuncType(1, &fromType, toType));
+        builder.addTargetIntrinsicDecoration(func, CapabilitySet::makeEmpty(), UnownedTerminatedStringSlice("transpose($0)"));
+        return func;
+    }
+
+    bool tryLowerToTransposedNativeMatrix(IRMatrixType* matrixType, TypeLoweringConfig config, LoweredElementTypeInfo& info)
+    {
+        if (getIntVal(matrixType->getLayout()) != SLANG_MATRIX_LAYOUT_COLUMN_MAJOR)
+            return false;
+        auto elementType = as<IRBasicType>(matrixType->getElementType());
+        if (!elementType || elementType->getBaseType() != BaseType::Float)
+            return false;
+        // Uniform buffers only: they are read-only, so element/row stores never need lowering.
+        auto rowCount = getIntVal(matrixType->getRowCount());
+        if (config.layoutRuleName != IRTypeLayoutRuleName::Std140 || rowCount < 3)
+            return false;
+
+        IRBuilder builder(matrixType);
+        builder.setInsertAfter(matrixType);
+        // The storage matrix is tagged row-major: for a square matrix it would otherwise be the very
+        // same IR type as the logical matrix, and the pass would skip the conversion. WGSL emission
+        // ignores the layout operand.
+        auto storageType = builder.getMatrixType(
+            matrixType->getElementType(),
+            matrixType->getColumnCount(),
+            matrixType->getRowCount(),
+            builder.getIntValue(matrixType->getLayout()->getDataType(), SLANG_MATRIX_LAYOUT_ROW_MAJOR));
+
+        auto toLogical = getTransposeIntrinsic(builder, storageType, matrixType);
+        auto toStorage = getTransposeIntrinsic(builder, matrixType, storageType);
+
+        // storage address -> logical value
+        auto load = builder.createFunc();
+        {
+            auto refType = builder.getRefParamType(storageType, AddressSpace::Generic);
+            load->setFullType(builder.getFuncType(1, (IRType**)&refType, matrixType));
+            builder.addForceInlineDecoration(load);
+            builder.setInsertInto(load);
+            builder.emitBlock();
+            auto addr = builder.emitParam(refType);
+            IRInst* value = builder.emitLoad(addr);
+            builder.emitReturn(builder.emitCallInst(matrixType, toLogical, 1, &value));
+        }
+        // (storage address, logical value) -> store
+        builder.setInsertAfter(matrixType);
+        auto store = builder.createFunc();
+        {
+            auto refType = builder.getRefParamType(storageType, AddressSpace::Generic);
+            IRType* paramTypes[] = {refType, matrixType};
+            store->setFullType(builder.getFuncType(2, paramTypes, builder.getVoidType()));
+            builder.addForceInlineDecoration(store);
+            builder.setInsertInto(store);
+            builder.emitBlock();
+            auto addr = builder.emitParam(refType);
+            IRInst* value = builder.emitParam(matrixType);
+            builder.emitStore(addr, builder.emitCallInst(storageType, toStorage, 1, &value));
+            builder.emitReturn();
+        }
+
+        info.originalType = matrixType;
+        info.loweredType = storageType;
+        info.convertLoweredToOriginal = load;
+        info.convertOriginalToLowered = store;
+        return true;
+    }
+
+    // WGSL `bool` is not host-shareable, so it cannot appear in uniform or storage buffers.
+    // Store `bool`/`vector<bool, N>` as `u32`/`vecN<u32>` (the 4-byte layout `bool` already has)
+    // and convert at each access.
+    LoweredElementTypeInfo lowerLeafLogicalType(IRType* type, TypeLoweringConfig config) override
+    {
+        auto scalarType = type;
+        auto vectorType = as<IRVectorType>(type);
+        if (vectorType)
+            scalarType = vectorType->getElementType();
+        if (as<IRBoolType>(scalarType))
+        {
+            IRBuilder builder(type);
+            builder.setInsertBefore(type);
+            LoweredElementTypeInfo info = {};
+            info.originalType = type;
+            info.loweredType = builder.getUIntType();
+            if (vectorType)
+                info.loweredType =
+                    builder.getVectorType(info.loweredType, vectorType->getElementCount());
+            info.convertLoweredToOriginal = kIROp_BuiltinCast;
+            info.convertOriginalToLowered = kIROp_BuiltinCast;
+            return info;
+        }
+        if (auto matrixType = as<IRMatrixType>(type))
+        {
+            LoweredElementTypeInfo info = {};
+            if (config.lowerToPhysicalType && tryLowerToTransposedNativeMatrix(matrixType, config, info))
+                return info;
+        }
+        return DefaultBufferElementTypeLoweringPolicy::lowerLeafLogicalType(type, config);
+    }
+
+    IRType* getMatrixStorageElementType(IRType* elementType, TypeLoweringConfig config) override
+    {
+        if (as<IRBoolType>(elementType))
+        {
+            IRBuilder builder(elementType);
+            builder.setInsertBefore(elementType);
+            return builder.getUIntType();
+        }
+        return DefaultBufferElementTypeLoweringPolicy::getMatrixStorageElementType(elementType, config);
     }
 };
 

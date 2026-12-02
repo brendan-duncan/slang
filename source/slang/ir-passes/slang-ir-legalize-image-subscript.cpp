@@ -63,14 +63,17 @@ void legalizeStore(
     SLANG_ASSERT(imageSubscript->getImage());
     IRTextureType* textureType = as<IRTextureType>(imageSubscript->getImage()->getFullType());
     SLANG_ASSERT(textureType);
-    auto imageElementType = cast<IRPtrTypeBase>(imageSubscript->getDataType())->getValueType();
+    // A `unorm`/`snorm` texel type is the attributed vector type: look through the attribute, or
+    // `vector4Type` would be a vector of vectors.
+    auto imageElementType = dropNormAttributes(
+        cast<IRPtrTypeBase>(imageSubscript->getDataType())->getValueType());
     auto vectorBaseType = getIRVectorBaseType(imageElementType);
     IRType* vector4Type = builder.getVectorType(vectorBaseType, 4);
     IRType* coordType = imageSubscript->getCoord()->getDataType();
     int coordVectorSize = getIRVectorElementSize(coordType);
 
-    bool seperateArrayCoord =
-        (isMetalTarget(target) && textureType->isArray());     // seperate array param
+    bool seperateArrayCoord = ((isMetalTarget(target) || isWGPUTarget(target)) &&
+                               textureType->isArray()); // seperate array param
     bool seperateSampleCoord = (textureType->isMultisample()); // seperate sample param
 
     if (seperateSampleCoord && isMetalTarget(target))
@@ -209,18 +212,34 @@ void legalizeStore(
             // Here we assume the imageElementType is already lowered into float4/uint4 types from
             // any user-defined type.
             SLANG_ASSERT(imageElementType->getOp() == kIROp_VectorType);
-            auto originalValue = builder.emitImageLoad(vector4Type, loadParams);
             Array<IRInst*, 4> indices;
+            bool writesWholeTexel =
+                swizzledStore->getElementCount() == (UInt)getIRVectorElementSize(imageElementType);
             for (UInt i = 0; i < swizzledStore->getElementCount(); i++)
             {
                 indices.add(swizzledStore->getElementIndex(i));
+                auto index = as<IRIntLit>(swizzledStore->getElementIndex(i));
+                writesWholeTexel = writesWholeTexel && index && index->getValue() == (IRIntegerValue)i;
             }
-            auto newValue = builder.emitSwizzleSet(
-                vector4Type,
-                originalValue,
-                swizzledStore->getSource(),
-                swizzledStore->getElementCount(),
-                indices.getBuffer());
+            IRInst* newValue = nullptr;
+            if (writesWholeTexel)
+            {
+                // `tex[p].rgba = v` replaces every component in order: a plain store, with no read
+                // of the old texel (which would also force read_write access on WGSL).
+                newValue = swizzledStore->getSource();
+                if (getIRVectorElementSize(imageElementType) != 4)
+                    newValue = builder.emitVectorReshape(vector4Type, newValue);
+            }
+            else
+            {
+                auto originalValue = builder.emitImageLoad(vector4Type, loadParams);
+                newValue = builder.emitSwizzleSet(
+                    vector4Type,
+                    originalValue,
+                    swizzledStore->getSource(),
+                    swizzledStore->getElementCount(),
+                    indices.getBuffer());
+            }
             storeParams[kValueParamIndex] = newValue;
             auto imageStore = builder.emitImageStore(builder.getVoidType(), storeParams);
             storeInst->replaceUsesWith(imageStore);

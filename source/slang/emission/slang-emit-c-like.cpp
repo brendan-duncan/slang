@@ -1265,6 +1265,8 @@ String CLikeSourceEmitter::generateName(IRInst* inst)
     // to provide the basis for the actual name in the output code.
     if (auto nameHintDecoration = inst->findDecoration<IRNameHintDecoration>())
     {
+        if (m_minifyNames)
+            return _generateHashedMinifiedName(nameHintDecoration->getName());
         return _generateUniqueName(nameHintDecoration->getName());
     }
 
@@ -1289,11 +1291,98 @@ String CLikeSourceEmitter::generateName(IRInst* inst)
 
     // Otherwise fall back to a construct temporary name
     // for the instruction.
+    if (m_minifyNames)
+        return _generateMinifiedName();
+
     StringBuilder sb;
     sb << "_S";
     sb << Int32(getID(inst));
 
     return sb.produceString();
+}
+
+// Short names must not collide with keywords, reserved words or predeclared (builtin) names.
+// Every keyword/reserved word/builtin of up to three characters is listed; longer generated
+// names are only reached after ~150k identifiers and would also have to match exactly.
+static bool _isReservedMinifiedName(const String& name)
+{
+    static const char* const kAvoid[] = {
+        "as", "do", "fn", "if", "in", "of", "asm", "for", "get", "let", "mod", "new", "nil", "pub",
+        "ref", "set", "std", "try", "use", "var", "abs", "all", "any", "cos", "dot", "exp", "fma",
+        "log", "max", "min", "mix", "pow", "sin", "tan", "f16", "f32", "f64", "i32", "i64", "u32",
+        "u64", "i8", "u8", "i16", "u16", "ptr", "mat", "vec", "NaN"};
+    for (auto avoid : kAvoid)
+    {
+        if (name == avoid)
+            return true;
+    }
+    return false;
+}
+
+static const char kMinifiedFirst[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static const char kMinifiedRest[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+static const Index kMinifiedFirstCount = sizeof(kMinifiedFirst) - 1;
+static const Index kMinifiedRestCount = sizeof(kMinifiedRest) - 1;
+
+// Shortest-first enumeration of identifiers: a..Z, aa..Z9, aaa.. and so on.
+static String _minifiedNameFromIndex(Index n)
+{
+    StringBuilder sb;
+    sb.appendChar(kMinifiedFirst[n % kMinifiedFirstCount]);
+    n /= kMinifiedFirstCount;
+    while (n > 0)
+    {
+        n -= 1;
+        sb.appendChar(kMinifiedRest[n % kMinifiedRestCount]);
+        n /= kMinifiedRestCount;
+    }
+    return sb.produceString();
+}
+
+String CLikeSourceEmitter::_generateMinifiedName()
+{
+    for (;;)
+    {
+        String name = _minifiedNameFromIndex(m_minifiedNameCounter++);
+        if (!_isReservedMinifiedName(name) && m_minifiedNamesUsed.add(name))
+            return name;
+    }
+}
+
+String CLikeSourceEmitter::_generateHashedMinifiedName(const UnownedStringSlice& hint)
+{
+    // The n-th declaration with a given hint is keyed as "<hint>#<n>", so it maps to the same name
+    // in every variant that declares it, whatever else the variant adds before it. A counter
+    // instead renames everything after the first added declaration, which defeats the
+    // cross-variant matching that shader blob compression relies on.
+    Index& occurrence = m_minifiedHintCounts.getOrAddValue(String(hint), 0);
+    StringBuilder key;
+    key << hint << "#" << occurrence++;
+
+    // FNV-1a, so the names are stable across platforms and runs.
+    uint64_t hash = 14695981039346656037ull;
+    for (char c : key.getUnownedSlice())
+    {
+        hash ^= (uint8_t)c;
+        hash *= 1099511628211ull;
+    }
+
+    // Three-character names: wide enough that collisions are rare, so a variant's extra
+    // declarations seldom displace another declaration's name.
+    const uint64_t kSpace = uint64_t(kMinifiedFirstCount) * kMinifiedRestCount * kMinifiedRestCount;
+    for (uint64_t probe = 0;; ++probe)
+    {
+        uint64_t n = (hash + probe) % kSpace;
+        StringBuilder sb;
+        sb.appendChar(kMinifiedFirst[n % kMinifiedFirstCount]);
+        n /= kMinifiedFirstCount;
+        sb.appendChar(kMinifiedRest[n % kMinifiedRestCount]);
+        n /= kMinifiedRestCount;
+        sb.appendChar(kMinifiedRest[n % kMinifiedRestCount]);
+        String name = sb.produceString();
+        if (!_isReservedMinifiedName(name) && m_minifiedNamesUsed.add(name))
+            return name;
+    }
 }
 
 String CLikeSourceEmitter::getName(IRInst* inst)
