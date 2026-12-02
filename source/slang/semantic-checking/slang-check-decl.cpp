@@ -3931,6 +3931,13 @@ static bool _initExprIsRuntimeValue(ASTBuilder* astBuilder, Expr* expr)
 
 void SemanticsDeclBodyVisitor::checkVarDeclCommon(VarDeclBase* varDecl)
 {
+    // DXC and FXC accept and ignore an initializer on a groupshared variable.
+    if (getSourceLanguage() == SourceLanguage::HLSL && varDecl->initExpr &&
+        varDecl->findModifier<HLSLGroupSharedModifier>())
+    {
+        getSink()->diagnose(Diagnostics::GroupsharedInitializerIgnored{.decl = varDecl});
+        varDecl->initExpr = nullptr;
+    }
     DiagnoseIsAllowedInitExpr(varDecl, getSink());
 
     // Check for arrays of non-addressable types
@@ -3989,7 +3996,18 @@ void SemanticsDeclBodyVisitor::checkVarDeclCommon(VarDeclBase* varDecl)
                 getSink()->getErrorCount() == errorCountBeforeInitCheck &&
                 _initExprIsRuntimeValue(getASTBuilder(), initExpr))
             {
-                getSink()->diagnose(Diagnostics::StaticConstGlobalNonConstantInit{.decl = varDecl});
+                // HLSL (DXC/FXC) accepts a `static const` global initialized from a runtime value,
+                // e.g. `static const uint x = asuint(someUniform.x);`, and evaluates it per
+                // invocation. Treat it as a plain `static` global, which is initialized at runtime.
+                if (getSourceLanguage() == SourceLanguage::HLSL)
+                {
+                    if (auto constModifier = varDecl->findModifier<ConstModifier>())
+                        removeModifier(varDecl, constModifier);
+                }
+                else
+                {
+                    getSink()->diagnose(Diagnostics::StaticConstGlobalNonConstantInit{.decl = varDecl});
+                }
             }
         }
     }

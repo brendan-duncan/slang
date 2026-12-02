@@ -7,6 +7,20 @@ public module core;
 typedef half float16_t;
 /// @category scalar_types
 typedef float float32_t;
+
+// HLSL minimum-precision types. As with DXC under `-enable-16bit-types`, they are the 16-bit types,
+// which keeps them distinct from `float`/`int`/`uint` for overload resolution. With
+// `-min-precision-as-32bit` they are lowered back to 32 bits after linking, matching DXC's default.
+/// @category scalar_types
+typedef half min16float;
+/// @category scalar_types
+typedef half min10float;
+/// @category scalar_types
+typedef int16_t min16int;
+/// @category scalar_types
+typedef int16_t min12int;
+/// @category scalar_types
+typedef uint16_t min16uint;
 /// @category scalar_types
 typedef double float64_t;
 
@@ -2686,6 +2700,12 @@ static const struct {
     {"uint64_t",    "u64"},
 
     {"bool",        "b"},
+
+    {"min16float",  "f16"},
+    {"min10float",  "f16"},
+    {"min16int",    "i16"},
+    {"min12int",    "i16"},
+    {"min16uint",   "u16"},
 };
 
 static const int kTypeCount = sizeof(kTypes) / sizeof(kTypes[0]);
@@ -2719,7 +2739,27 @@ for (int tt = 0; tt < kBaseTypeCount; ++tt)
     sb << "{\n";
     sb << "    __implicit_conversion(" << kConversionCost_OneVectorToScalar << ")\n";
     sb << "    __init(vector<" << tname << ",1> v) { this = v[0]; }\n";
+    // HLSL implicit truncation of a wider vector to a scalar keeps the first component.
+    for (int mm = 2; mm <= 4; ++mm)
+    {
+        sb << "    __implicit_conversion(" << kConversionCost_VectorTruncate << ")\n";
+        sb << "    __init(vector<" << tname << "," << mm << "> v) { this = v[0]; }\n";
+    }
     sb << "}\n";
+
+    // HLSL implicit truncation of a vector to a narrower vector keeps the leading components.
+    static const char* const kTruncateSwizzles[] = { "", "x", "xy", "xyz" };
+    for (int nn = 2; nn <= 3; ++nn)
+    {
+        sb << "extension vector<" << tname << "," << nn << ">\n";
+        sb << "{\n";
+        for (int mm = nn + 1; mm <= 4; ++mm)
+        {
+            sb << "    __implicit_conversion(" << kConversionCost_VectorTruncate << ")\n";
+            sb << "    __init(vector<" << tname << "," << mm << "> v) { this = v." << kTruncateSwizzles[nn] << "; }\n";
+        }
+        sb << "}\n";
+    }
 }
 
 // Declare additional built-in generic types

@@ -55,6 +55,9 @@ fn _slang_getNan() -> f32
 WGSLSourceEmitter::WGSLSourceEmitter(const Desc& desc)
     : CLikeSourceEmitter(desc)
 {
+    m_minifyNames = desc.codeGenContext &&
+                    desc.codeGenContext->getTargetReq()->getOptionSet().getBoolOption(
+                        CompilerOptionName::WGSLMinify);
     m_extensionTracker =
         dynamicCast<ShaderExtensionTracker>(desc.codeGenContext->getExtensionTracker());
     SLANG_ASSERT(m_extensionTracker);
@@ -265,8 +268,23 @@ void WGSLSourceEmitter::emitFuncHeaderImpl(IRFunc* func)
     }
 }
 
+void WGSLSourceEmitter::noteReadOnlyStorageTexture(IRInst* varDecl)
+{
+    m_readOnlyStorageTexture = false;
+    auto texture = as<IRTextureTypeBase>(varDecl->getDataType());
+    if (!texture || texture->getAccess() != SLANG_RESOURCE_ACCESS_READ_WRITE)
+        return;
+    if (auto qualifiers = varDecl->findDecoration<IRMemoryQualifierSetDecoration>())
+    {
+        const auto flags = qualifiers->getMemoryQualifierBit();
+        m_readOnlyStorageTexture = (flags & MemoryQualifierSetModifier::Flags::kReadOnly) &&
+                                   !(flags & MemoryQualifierSetModifier::Flags::kWriteOnly);
+    }
+}
+
 void WGSLSourceEmitter::emitSimpleFuncParamImpl(IRParam* param)
 {
+    noteReadOnlyStorageTexture(param);
     if (auto sysSemanticDecor = param->findDecoration<IRTargetSystemValueDecoration>())
     {
         m_writer->emit("@builtin(");
@@ -310,8 +328,38 @@ static bool isPowerOf2(const uint32_t n)
     return (n != 0U) && ((n - 1U) & n) == 0U;
 }
 
+bool WGSLSourceEmitter::isEntryPointIOStructKey(IRInst* inst)
+{
+    if (!m_entryPointIOKeysCollected)
+    {
+        m_entryPointIOKeysCollected = true;
+        auto addStructKeys = [&](IRType* type)
+        {
+            if (auto ptrType = as<IRPtrTypeBase>(type))
+                type = ptrType->getValueType();
+            if (auto structType = as<IRStructType>(type))
+            {
+                for (auto field : structType->getFields())
+                    m_entryPointIOStructKeys.add(field->getKey());
+            }
+        };
+        for (auto globalInst : m_irModule->getGlobalInsts())
+        {
+            auto func = as<IRFunc>(globalInst);
+            if (!func || !func->findDecoration<IREntryPointDecoration>())
+                continue;
+            addStructKeys(func->getResultType());
+            for (auto param : func->getParams())
+                addStructKeys(param->getFullType());
+        }
+    }
+    return m_entryPointIOStructKeys.contains(inst);
+}
+
 bool WGSLSourceEmitter::maybeEmitSystemSemantic(IRInst* inst)
 {
+    if (as<IRStructKey>(inst) && !isEntryPointIOStructKey(inst))
+        return false;
     if (auto sysSemanticDecor = inst->findDecoration<IRTargetSystemValueDecoration>())
     {
         m_writer->emit("@builtin(");
@@ -324,6 +372,8 @@ bool WGSLSourceEmitter::maybeEmitSystemSemantic(IRInst* inst)
 
 void WGSLSourceEmitter::emitSemanticsPrefixImpl(IRInst* inst)
 {
+    if (as<IRStructKey>(inst) && !isEntryPointIOStructKey(inst))
+        return;
     if (!maybeEmitSystemSemantic(inst))
     {
         if (auto semanticDecoration = inst->findDecoration<IRSemanticDecoration>())
@@ -334,6 +384,101 @@ void WGSLSourceEmitter::emitSemanticsPrefixImpl(IRInst* inst)
             return;
         }
     }
+}
+
+// WGSL's natural (attribute-free) size and alignment of a host-shareable type, or false if unknown.
+static bool getNaturalWGSLSizeAndAlignment(IRType* type, uint32_t& outSize, uint32_t& outAlignment)
+{
+    if (auto basicType = as<IRBasicType>(type))
+    {
+        switch (basicType->getBaseType())
+        {
+        case BaseType::Float:
+        case BaseType::Int:
+        case BaseType::UInt:
+            outSize = outAlignment = 4;
+            return true;
+        case BaseType::Half:
+            outSize = outAlignment = 2;
+            return true;
+        default:
+            return false;
+        }
+    }
+    if (auto vectorType = as<IRVectorType>(type))
+    {
+        uint32_t scalarSize, scalarAlignment;
+        auto count = as<IRIntLit>(vectorType->getElementCount());
+        if (!count || !getNaturalWGSLSizeAndAlignment(vectorType->getElementType(), scalarSize, scalarAlignment))
+            return false;
+        const uint32_t n = (uint32_t)count->getValue();
+        outSize = scalarSize * n;
+        outAlignment = scalarSize * (n == 2 ? 2 : 4);
+        return n >= 2 && n <= 4;
+    }
+    if (auto matrixType = as<IRMatrixType>(type))
+    {
+        // WGSL `matCxR` is C columns of `vecR`. Slang emits HLSL `matrix<T,R,C>` as `matRxC`.
+        auto rows = as<IRIntLit>(matrixType->getRowCount());
+        auto columns = as<IRIntLit>(matrixType->getColumnCount());
+        uint32_t scalarSize, scalarAlignment;
+        if (!rows || !columns ||
+            !getNaturalWGSLSizeAndAlignment(matrixType->getElementType(), scalarSize, scalarAlignment))
+            return false;
+        const uint32_t wgslColumns = (uint32_t)rows->getValue();
+        const uint32_t wgslRows = (uint32_t)columns->getValue();
+        const uint32_t columnAlignment = scalarSize * (wgslRows == 2 ? 2 : 4);
+        outAlignment = columnAlignment;
+        outSize = wgslColumns * columnAlignment;
+        return true;
+    }
+    if (auto arrayType = as<IRArrayType>(type))
+    {
+        auto count = as<IRIntLit>(arrayType->getElementCount());
+        uint32_t elementSize, elementAlignment;
+        if (!count || arrayType->getArrayStride() ||
+            !getNaturalWGSLSizeAndAlignment(arrayType->getElementType(), elementSize, elementAlignment))
+            return false;
+        const uint32_t stride = (elementSize + elementAlignment - 1) / elementAlignment * elementAlignment;
+        outAlignment = elementAlignment;
+        outSize = stride * (uint32_t)count->getValue();
+        return true;
+    }
+    if (auto structType = as<IRStructType>(type))
+    {
+        // Emitted structs keep their first member's @align and every member at Slang's offset, so
+        // their WGSL size and alignment are Slang's.
+        auto sizeAndAlignment = structType->findDecoration<IRSizeAndAlignmentDecoration>();
+        if (!sizeAndAlignment)
+            return false;
+        outSize = (uint32_t)sizeAndAlignment->getSize();
+        outAlignment = (uint32_t)sizeAndAlignment->getAlignment();
+        return true;
+    }
+    return false;
+}
+
+bool WGSLSourceEmitter::isFieldAtNaturalWGSLOffset(IRStructType* structType, IRStructField* field, uint32_t fieldOffset)
+{
+    IRStructField* previous = nullptr;
+    for (auto f : structType->getFields())
+    {
+        if (f == field)
+            break;
+        if (!as<IRVoidType>(f->getFieldType()))
+            previous = f;
+    }
+    if (!previous)
+        return false;
+    auto previousOffset = previous->findDecoration<IROffsetDecoration>();
+    uint32_t previousSize, previousAlignment, fieldSize, fieldAlignment;
+    if (!previousOffset ||
+        !getNaturalWGSLSizeAndAlignment(previous->getFieldType(), previousSize, previousAlignment) ||
+        !getNaturalWGSLSizeAndAlignment(field->getFieldType(), fieldSize, fieldAlignment))
+        return false;
+    const uint32_t previousEnd = (uint32_t)previousOffset->getOffset() + previousSize;
+    const uint32_t naturalOffset = (previousEnd + fieldAlignment - 1) / fieldAlignment * fieldAlignment;
+    return naturalOffset == fieldOffset;
 }
 
 void WGSLSourceEmitter::emitStructFieldAttributes(
@@ -369,6 +514,12 @@ void WGSLSourceEmitter::emitStructFieldAttributes(
     uint32_t fieldAlignment = 1U;
     while (((fieldAlignment & (structAlignment | fieldOffset)) == 0U))
         fieldAlignment = fieldAlignment << 1U;
+
+    // Omit the attribute when WGSL's natural layout already places the field at this offset. The
+    // first field always keeps it, so the struct's alignment (the maximum member alignment) and
+    // therefore its size and placement in an enclosing struct are unchanged.
+    if (isFieldAtNaturalWGSLOffset(structType, field, fieldOffset))
+        return;
 
     m_writer->emit("@align(");
     m_writer->emit(fieldAlignment);
@@ -725,6 +876,13 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
                 switch (texType->getAccess())
                 {
                 case SLANG_RESOURCE_ACCESS_READ_WRITE:
+                    if (m_readOnlyStorageTexture)
+                    {
+                        m_readOnlyStorageTexture = false;
+                        m_writer->emit(getWgslImageFormat(texType));
+                        m_writer->emit(", read");
+                    }
+                    else
                     {
                         ImageFormat fmt = getImageFormat(texType);
                         const char* fmtStr = getWgslImageFormat(texType);
@@ -873,6 +1031,7 @@ static bool isStaticConst(IRInst* inst)
 
 void WGSLSourceEmitter::emitVarKeywordImpl(IRType* type, IRInst* varDecl)
 {
+    noteReadOnlyStorageTexture(varDecl);
     switch (varDecl->getOp())
     {
     case kIROp_GlobalParam:
@@ -1472,9 +1631,17 @@ bool WGSLSourceEmitter::tryEmitInstStmtImpl(IRInst* inst)
             if (structuredBufferType)
             {
                 auto elementType = structuredBufferType->getElementType();
-                auto sizeDecor = elementType->findDecoration<IRSizeAndAlignmentDecoration>();
-                SLANG_ASSERT(sizeDecor);
-                strideValue = align(sizeDecor->getSize(), (int)sizeDecor->getAlignment());
+                if (as<IRAtomicType>(elementType))
+                {
+                    // 32-bit atomics (see legalizeWGSLAtomics).
+                    strideValue = 4;
+                }
+                else
+                {
+                    auto sizeDecor = elementType->findDecoration<IRSizeAndAlignmentDecoration>();
+                    SLANG_ASSERT(sizeDecor);
+                    strideValue = align(sizeDecor->getSize(), (int)sizeDecor->getAlignment());
+                }
             }
             else
             {
@@ -1546,6 +1713,40 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
 
     switch (inst->getOp())
     {
+    case kIROp_ImageLoad:
+        {
+            // From `legalizeImageSubscript`: a storage texel read for a partial store such as
+            // `tex[p].x = v`. The array layer, if any, is a separate argument (aux coord 1).
+            auto imageOp = as<IRImageLoad>(inst);
+            m_writer->emit("textureLoad(");
+            emitOperand(imageOp->getImage(), getInfo(EmitOp::General));
+            m_writer->emit(", ");
+            emitOperand(imageOp->getCoord(), getInfo(EmitOp::General));
+            if (imageOp->hasAuxCoord1())
+            {
+                m_writer->emit(", ");
+                emitOperand(imageOp->getAuxCoord1(), getInfo(EmitOp::General));
+            }
+            m_writer->emit(")");
+            return true;
+        }
+    case kIROp_ImageStore:
+        {
+            auto imageOp = as<IRImageStore>(inst);
+            m_writer->emit("textureStore(");
+            emitOperand(imageOp->getImage(), getInfo(EmitOp::General));
+            m_writer->emit(", ");
+            emitOperand(imageOp->getCoord(), getInfo(EmitOp::General));
+            if (imageOp->hasAuxCoord1())
+            {
+                m_writer->emit(", ");
+                emitOperand(imageOp->getAuxCoord1(), getInfo(EmitOp::General));
+            }
+            m_writer->emit(", ");
+            emitOperand(imageOp->getValue(), getInfo(EmitOp::General));
+            m_writer->emit(")");
+            return true;
+        }
     case kIROp_MakeVectorFromScalar:
         {
             // In WGSL this is done by calling the vec* overloads listed in [1]
@@ -1616,6 +1817,39 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
 
     case kIROp_BitCast:
         {
+            // A constant bit pattern that is a non-finite f32 (e.g. HLSL `asfloat(0xFFFFFFFF)`,
+            // used to kill vertices with NaN positions) cannot be a WGSL const-expression: Tint
+            // rejects "value nan cannot be represented as 'f32'". Produce it at runtime, as for
+            // NaN/infinity float literals.
+            // The literal may sit behind integer casts, e.g. `asfloat((uint)-1)` -> `u32(4294967295)`.
+            IRInst* bitsOperand = inst->getOperand(0);
+            while ((bitsOperand->getOp() == kIROp_IntCast || bitsOperand->getOp() == kIROp_BuiltinCast ||
+                       bitsOperand->getOp() == kIROp_BitCast) &&
+                   as<IRBasicType>(bitsOperand->getDataType()) &&
+                   isIntegralType(bitsOperand->getDataType()))
+                bitsOperand = bitsOperand->getOperand(0);
+            if (auto intLit = as<IRIntLit>(bitsOperand))
+            {
+                auto basicType = as<IRBasicType>(inst->getDataType());
+                if (basicType && basicType->getBaseType() == BaseType::Float)
+                {
+                    const uint32_t bits = (uint32_t)intLit->getValue();
+                    if ((bits & 0x7f800000u) == 0x7f800000u)
+                    {
+                        if ((bits & 0x007fffffu) != 0)
+                        {
+                            ensurePrelude(kWGSLBuiltinPreludeGetNan);
+                            m_writer->emit("_slang_getNan()");
+                        }
+                        else
+                        {
+                            ensurePrelude(kWGSLBuiltinPreludeGetInfinity);
+                            m_writer->emit((bits & 0x80000000u) ? "_slang_getInfinity(false)" : "_slang_getInfinity(true)");
+                        }
+                        return true;
+                    }
+                }
+            }
             // In WGSL there is a built-in bitcast function!
             // https://www.w3.org/TR/WGSL/#bitcast-builtin
             m_writer->emit("bitcast");
@@ -1992,6 +2226,9 @@ void WGSLSourceEmitter::emitInterpolationModifiersImpl(
     };
     InterpolationType interpolationType = InterpolationType::Perspective;
     InterpolationSampling interpolationSampling = InterpolationSampling::Center;
+
+    if (as<IRStructKey>(varInst) && !isEntryPointIOStructKey(varInst))
+        return;
 
     for (auto decoration : varInst->getDecorations())
     {

@@ -1968,6 +1968,10 @@ public:
     template<typename F>
     Expr* moveTemp(Expr* const& expr, F const& func);
 
+    /// Bind `expr` to a fresh temporary and return an l-value reference to it (HLSL calls of
+    /// default-mutating methods on non-l-value receivers).
+    Expr* moveToLValueTemp(Expr* expr);
+
     /// Execute `func` on a variable with the value of `expr`.
     ///
     /// If `expr` is just a reference to an immutable (e.g., `let`) variable

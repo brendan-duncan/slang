@@ -100,6 +100,23 @@ private:
     bool m_requiresImmediateAddressSpace = false;
 
     RefPtr<ShaderExtensionTracker> m_extensionTracker;
+private:
+    // Field keys of the structs that are entry-point inputs or outputs. Only these may carry WGSL
+    // IO attributes (@location, @builtin, @interpolate); an internal struct that merely reuses a
+    // varying declaration (e.g. Shader Graph's unpacked `Varyings`) must not, or Tint rejects
+    // duplicate locations and @interpolate without @location.
+    bool isEntryPointIOStructKey(IRInst* inst);
+
+    // True when WGSL's natural layout places `field` at `fieldOffset`, so no @align is needed.
+    bool isFieldAtNaturalWGSLOffset(IRStructType* structType, IRStructField* field, uint32_t fieldOffset);
+    bool m_entryPointIOKeysCollected = false;
+
+    // Set while declaring a global or parameter that is a never-written RWTexture (see
+    // inferWGSLStorageTextureAccess); the next storage texture type is emitted with `read` access.
+    bool m_readOnlyStorageTexture = false;
+    void noteReadOnlyStorageTexture(IRInst* varDecl);
+    HashSet<IRInst*> m_entryPointIOStructKeys;
+
 };
 
 } // namespace Slang

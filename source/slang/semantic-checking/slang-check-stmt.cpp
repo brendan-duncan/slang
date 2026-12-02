@@ -448,6 +448,15 @@ void SemanticsStmtVisitor::visitSwitchStmt(SwitchStmt* stmt)
 
     stmt->condition = CheckExpr(stmt->condition);
 
+    // HLSL (DXC/FXC) accepts a floating-point `switch` selector and converts it to `int`.
+    if (getSourceLanguage() == SourceLanguage::HLSL)
+    {
+        auto basicType = as<BasicExpressionType>(stmt->condition->type.type);
+        if (basicType && (BaseTypeInfo::getInfo(basicType->getBaseType()).flags &
+                          BaseTypeInfo::Flag::FloatingPoint))
+            stmt->condition = coerce(CoercionSite::General, m_astBuilder->getIntType(), stmt->condition, getSink());
+    }
+
     // Reject a non-integer/enum selector here so no inconsistent `switch` reaches IR
     // lowering; skip when the condition already failed to check to avoid a cascade.
     auto conditionType = stmt->condition->type.type;
