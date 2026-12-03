@@ -1,13 +1,16 @@
-// WGSL's comparison sampling builtins take only texture_depth_* textures, so a comparison sample of
-// a Texture2D<float> is reported at compile time instead of emitting a textureSampleCompare call on
-// a texture_2d<f32>, which the WGSL validator rejects at pipeline creation.
-//DIAGNOSTIC_TEST:SIMPLE(filecheck=CMP,exit-code=2):-target wgsl -stage compute -entry sampleCmpMain
-//DIAGNOSTIC_TEST:SIMPLE(filecheck=GATHER,exit-code=2):-target wgsl -stage compute -entry gatherCmpMain
-//DIAGNOSTIC_TEST:SIMPLE(filecheck=GATHEROFF,exit-code=2):-target wgsl -stage compute -entry gatherCmpOffsetMain
-//DIAGNOSTIC_TEST:SIMPLE(filecheck=LZOFF,exit-code=2):-target wgsl -stage compute -entry sampleCmpLevelZeroOffsetMain
-//DIAGNOSTIC_TEST:SIMPLE(filecheck=SCMP,exit-code=2):-target wgsl -stage fragment -entry sampleCmpFragment
-//DIAGNOSTIC_TEST:SIMPLE(filecheck=SCMPOFF,exit-code=2):-target wgsl -stage fragment -entry sampleCmpOffsetFragment
-// A depth texture still compiles.
+// WGSL's comparison sampling builtins take only texture_depth_* textures, but HLSL allows comparison
+// sampling of an ordinary Texture2D<float>. Such a texture is retyped to its depth flavor
+// (inferWGSLDepthTextures), so the output passes WGSL validation.
+//TEST:SIMPLE(filecheck=CMP):-target wgsl -stage compute -entry sampleCmpMain
+//TEST:SIMPLE(filecheck=GATHER):-target wgsl -stage compute -entry gatherCmpMain
+//TEST:SIMPLE(filecheck=GATHEROFF):-target wgsl -stage compute -entry gatherCmpOffsetMain
+//TEST:SIMPLE(filecheck=LZOFF):-target wgsl -stage compute -entry sampleCmpLevelZeroOffsetMain
+//TEST:SIMPLE(filecheck=SCMP):-target wgsl -stage fragment -entry sampleCmpFragment
+//TEST:SIMPLE(filecheck=SCMPOFF):-target wgsl -stage fragment -entry sampleCmpOffsetFragment
+// Tint validation of the retyped output.
+//TEST:SIMPLE(filecheck=SPV):-target wgsl-spirv-asm -stage fragment -entry sampleCmpFragment
+//TEST:SIMPLE(filecheck=SPV):-target wgsl-spirv-asm -stage compute -entry gatherCmpOffsetMain
+// A texture declared as a depth texture is unchanged.
 //TEST:SIMPLE(filecheck=DEPTH):-target wgsl -stage compute -entry depthMain
 
 Texture2D<float> colorTex;
@@ -15,57 +18,53 @@ DepthTexture2D depthTex;
 SamplerComparisonState cmpSampler;
 RWStructuredBuffer<float4> outputBuffer;
 
+// CMP: var colorTex_{{[0-9]+}} : texture_depth_2d;
+// CMP: textureSampleCompareLevel(
 [numthreads(1, 1, 1)]
 void sampleCmpMain()
 {
-    // CMP: error[E41400]: static assertion failed
-    // CMP: WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
-    // CMP: colorTex.SampleCmpLevelZero
     outputBuffer[0].x = colorTex.SampleCmpLevelZero(cmpSampler, float2(0.5, 0.5), 0.5);
 }
 
+// GATHER: var colorTex_{{[0-9]+}} : texture_depth_2d;
+// GATHER: textureGatherCompare(
 [numthreads(1, 1, 1)]
 void gatherCmpMain()
 {
-    // GATHER: error[E41400]: static assertion failed
-    // GATHER: WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
-    // GATHER: colorTex.GatherCmp
     outputBuffer[0] = colorTex.GatherCmp(cmpSampler, float2(0.5, 0.5), 0.5);
 }
 
+// GATHEROFF: var colorTex_{{[0-9]+}} : texture_depth_2d;
+// GATHEROFF: textureGatherCompare(
 [numthreads(1, 1, 1)]
 void gatherCmpOffsetMain()
 {
-    // GATHEROFF: error[E41400]: static assertion failed
-    // GATHEROFF: WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
-    // GATHEROFF: colorTex.GatherCmp
     outputBuffer[0] = colorTex.GatherCmp(cmpSampler, float2(0.5, 0.5), 0.5, int2(1, 0));
 }
 
+// LZOFF: var colorTex_{{[0-9]+}} : texture_depth_2d;
+// LZOFF: textureSampleCompareLevel(
 [numthreads(1, 1, 1)]
 void sampleCmpLevelZeroOffsetMain()
 {
-    // LZOFF: error[E41400]: static assertion failed
-    // LZOFF: WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
-    // LZOFF: colorTex.SampleCmpLevelZero
     outputBuffer[0].x = colorTex.SampleCmpLevelZero(cmpSampler, float2(0.5, 0.5), 0.5, int2(1, 0));
 }
 
+// SCMP: var colorTex_{{[0-9]+}} : texture_depth_2d;
+// SCMP: textureSampleCompare(
 float4 sampleCmpFragment(float4 p: SV_Position) : SV_Target
 {
-    // SCMP: error[E41400]: static assertion failed
-    // SCMP: WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
-    // SCMP: colorTex.SampleCmp
     return colorTex.SampleCmp(cmpSampler, p.xy, 0.5);
 }
 
+// SCMPOFF: var colorTex_{{[0-9]+}} : texture_depth_2d;
+// SCMPOFF: textureSampleCompare(
 float4 sampleCmpOffsetFragment(float4 p: SV_Position) : SV_Target
 {
-    // SCMPOFF: error[E41400]: static assertion failed
-    // SCMPOFF: WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
-    // SCMPOFF: colorTex.SampleCmp
     return colorTex.SampleCmp(cmpSampler, p.xy, 0.5, int2(1, 0));
 }
+
+// SPV: OpEntryPoint
 
 // DEPTH: var depthTex_{{[0-9]+}} : texture_depth_2d;
 // DEPTH: textureSampleCompareLevel(
