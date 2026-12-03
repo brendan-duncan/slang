@@ -1301,16 +1301,25 @@ String CLikeSourceEmitter::generateName(IRInst* inst)
     return sb.produceString();
 }
 
-// Short names must not collide with keywords, reserved words or predeclared (builtin) names.
-// Every keyword/reserved word/builtin of up to three characters is listed; longer generated
-// names are only reached after ~150k identifiers and would also have to match exactly.
+// Short names must not collide with WGSL keywords, reserved words or predeclared names (builtin
+// types and functions), which a module-scope declaration would shadow. The list is hand-maintained
+// from the WGSL specification's keyword, reserved-word and builtin-name lists, restricted to names
+// of up to four characters. The counter only reaches five-character names after 12,596,220
+// identifiers, and hashed names have three characters, so longer names need no check.
 static bool _isReservedMinifiedName(const String& name)
 {
     static const char* const kAvoid[] = {
-        "as", "do", "fn", "if", "in", "of", "asm", "for", "get", "let", "mod", "new", "nil", "pub",
-        "ref", "set", "std", "try", "use", "var", "abs", "all", "any", "cos", "dot", "exp", "fma",
-        "log", "max", "min", "mix", "pow", "sin", "tan", "f16", "f32", "f64", "i32", "i64", "u32",
-        "u64", "i8", "u8", "i16", "u16", "ptr", "mat", "vec", "NaN"};
+        // Keywords and reserved words.
+        "NULL", "Self", "as", "asm", "auto", "case", "cast", "do", "else", "enum", "fn", "for",
+        "from", "get", "goto", "if", "impl", "in", "let", "loop", "meta", "mod", "move", "mut",
+        "new", "nil", "null", "of", "pass", "priv", "pub", "ref", "self", "set", "std", "this",
+        "true", "try", "type", "use", "var", "void", "with",
+        // Predeclared types.
+        "bool", "f16", "f32", "i32", "u32", "ptr", "vec2", "vec3", "vec4", "mat",
+        // Builtin functions.
+        "abs", "acos", "all", "any", "asin", "atan", "ceil", "cos", "cosh", "dot", "dpdx", "dpdy",
+        "exp", "exp2", "fma", "log", "log2", "max", "min", "mix", "modf", "pow", "sign", "sin",
+        "sinh", "sqrt", "step", "tan", "tanh"};
     for (auto avoid : kAvoid)
     {
         if (name == avoid)
@@ -1324,7 +1333,10 @@ static const char kMinifiedRest[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ
 static const Index kMinifiedFirstCount = sizeof(kMinifiedFirst) - 1;
 static const Index kMinifiedRestCount = sizeof(kMinifiedRest) - 1;
 
-// Shortest-first enumeration of identifiers: a..Z, aa..Z9, aaa.. and so on.
+// Shortest-first enumeration of identifiers: a..Z, aa..Z9, aaa.. and so on. This is a bijective
+// numeration (hence the `n -= 1`), so every index gives a distinct name and names grow as needed.
+// It is a different scheme from the fixed-width three-character encoding of the hashed names, so
+// the two enumerations overlap; `m_minifiedNamesUsed` is what keeps their results distinct.
 static String _minifiedNameFromIndex(Index n)
 {
     StringBuilder sb;
@@ -1351,10 +1363,12 @@ String CLikeSourceEmitter::_generateMinifiedName()
 
 String CLikeSourceEmitter::_generateHashedMinifiedName(const UnownedStringSlice& hint)
 {
-    // The n-th declaration with a given hint is keyed as "<hint>#<n>", so it maps to the same name
-    // in every variant that declares it, whatever else the variant adds before it. A counter
-    // instead renames everything after the first added declaration, which defeats the
-    // cross-variant matching that shader blob compression relies on.
+    // The n-th declaration with a given hint, in emission order, is keyed as "<hint>#<n>" and
+    // mapped by hash to a name. A declaration therefore keeps its name across variants of a
+    // shader unless two keys collide (rare, and resolved by probing against names already handed
+    // out, so a collision can displace a later key's name). That stability keeps variants alike,
+    // which the cross-variant matching of shader blob compression relies on. It also depends on
+    // declarations being emitted in the same relative order in every variant.
     Index& occurrence = m_minifiedHintCounts.getOrAddValue(String(hint), 0);
     StringBuilder key;
     key << hint << "#" << occurrence++;
@@ -1367,10 +1381,10 @@ String CLikeSourceEmitter::_generateHashedMinifiedName(const UnownedStringSlice&
         hash *= 1099511628211ull;
     }
 
-    // Three-character names: wide enough that collisions are rare, so a variant's extra
-    // declarations seldom displace another declaration's name.
+    // Three-character names: 52 * 62 * 62 (about 200k) of them, wide enough that collisions are
+    // rare, so a variant's extra declarations seldom displace another declaration's name.
     const uint64_t kSpace = uint64_t(kMinifiedFirstCount) * kMinifiedRestCount * kMinifiedRestCount;
-    for (uint64_t probe = 0;; ++probe)
+    for (uint64_t probe = 0; probe < kSpace; ++probe)
     {
         uint64_t n = (hash + probe) % kSpace;
         StringBuilder sb;
@@ -1383,6 +1397,10 @@ String CLikeSourceEmitter::_generateHashedMinifiedName(const UnownedStringSlice&
         if (!_isReservedMinifiedName(name) && m_minifiedNamesUsed.add(name))
             return name;
     }
+    // Every three-character name is taken or reserved: fall back to the counter names, which
+    // grow longer as needed. Both generators record names in `m_minifiedNamesUsed`, so names
+    // stay unique across them.
+    return _generateMinifiedName();
 }
 
 String CLikeSourceEmitter::getName(IRInst* inst)
@@ -5824,6 +5842,16 @@ void CLikeSourceEmitter::emitModuleImpl(IRModule* module, DiagnosticSink* sink)
     SLANG_UNUSED(sink);
 
     List<EmitAction> actions;
+
+    if (m_minifyNames)
+    {
+        // Entry points keep their names, so no generated short name may take one.
+        for (auto inst : module->getGlobalInsts())
+        {
+            if (inst->findDecoration<IREntryPointDecoration>())
+                m_minifiedNamesUsed.add(getName(inst));
+        }
+    }
 
     beforeComputeEmitActions(module);
     computeEmitActions(module, actions);

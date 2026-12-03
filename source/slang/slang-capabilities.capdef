@@ -2717,6 +2717,8 @@ alias atomic_glsl_hlsl_nvapi_cuda6_int64 = atomic_glsl_int64 | hlsl_nvapi + _sm_
 alias atomic_glsl_hlsl_nvapi_cuda9_int64 = atomic_glsl_int64 | hlsl_nvapi + _sm_4_0 | _cuda_sm_9_0;
 
 /// (All implemented targets) Capabilities required to use atomic operations
+/// The name lists the original targets; the alias also covers `wgsl` (use sites list it in their
+/// `[require(...)]` target sets).
 /// [Compound]
 alias atomic_glsl_hlsl_cuda_metal = atomic_glsl | _sm_5_0 | _cuda_sm_2_0 | metal | wgsl;
 /// (All implemented targets) Capabilities required to use atomic operations (cuda_sm_9 tier atomics)

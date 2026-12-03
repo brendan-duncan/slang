@@ -1996,7 +1996,9 @@ struct PeepholeContext : InstPassBase
                     builder.setInsertBefore(inst);
                     // `unorm`/`snorm` only describe how a typed resource converts stored values:
                     // the value type is the same with or without them (see `unorm` in
-                    // core.meta.slang), so `T is float` holds for `unorm float`.
+                    // core.meta.slang), so `T is float` holds for `unorm float`. This is
+                    // intended for every target and every use of `is`/`TypeEquals`: no client can
+                    // observe a difference between `unorm float` and `float` as a value type.
                     bool result = dropNormAttributes(left) == dropNormAttributes(right);
                     inst->replaceUsesWith(builder.getBoolValue(result));
                     maybeRemoveOldInst(inst);

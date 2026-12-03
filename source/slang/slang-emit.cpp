@@ -736,11 +736,110 @@ void calcRequiredLoweringPassSet(
     }
 }
 
+// The functions that lie on a call cycle (direct or mutual recursion), found as the strongly
+// connected components of the direct-call graph that contain a cycle (Tarjan's algorithm).
+static HashSet<IRFunc*> findRecursiveFunctions(IRModule* module)
+{
+    Dictionary<IRFunc*, List<IRFunc*>> callees;
+    List<IRFunc*> funcs;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        funcs.add(func);
+        auto& list = callees[func];
+        for (auto block : func->getBlocks())
+        {
+            for (auto child : block->getChildren())
+            {
+                auto call = as<IRCall>(child);
+                if (!call)
+                    continue;
+                if (auto callee = as<IRFunc>(call->getCallee()))
+                    list.add(callee);
+            }
+        }
+    }
+
+    HashSet<IRFunc*> result;
+    Dictionary<IRFunc*, Index> index;
+    Dictionary<IRFunc*, Index> lowLink;
+    HashSet<IRFunc*> onStack;
+    List<IRFunc*> stack;
+    Index nextIndex = 0;
+
+    // Iterative DFS: each frame is a function and the position of the next callee to visit.
+    struct Frame
+    {
+        IRFunc* func;
+        Index next;
+    };
+    for (auto root : funcs)
+    {
+        if (index.containsKey(root))
+            continue;
+        List<Frame> frames;
+        auto enter = [&](IRFunc* func)
+        {
+            index[func] = nextIndex;
+            lowLink[func] = nextIndex;
+            nextIndex++;
+            stack.add(func);
+            onStack.add(func);
+            frames.add(Frame{func, 0});
+        };
+        enter(root);
+        while (frames.getCount())
+        {
+            auto& frame = frames.getLast();
+            auto func = frame.func;
+            auto& list = callees[func];
+            if (frame.next < list.getCount())
+            {
+                auto callee = list[frame.next++];
+                if (!callees.containsKey(callee))
+                    continue;
+                if (!index.containsKey(callee))
+                    enter(callee);
+                else if (onStack.contains(callee))
+                    lowLink[func] = Math::Min(lowLink[func], index[callee]);
+                continue;
+            }
+            frames.removeLast();
+            if (frames.getCount())
+            {
+                auto parent = frames.getLast().func;
+                lowLink[parent] = Math::Min(lowLink[parent], lowLink[func]);
+            }
+            if (lowLink[func] != index[func])
+                continue;
+            // `func` is the root of a component: pop it.
+            List<IRFunc*> component;
+            IRFunc* member = nullptr;
+            do
+            {
+                member = stack.getLast();
+                stack.removeLast();
+                onStack.remove(member);
+                component.add(member);
+            } while (member != func);
+            bool isCycle = component.getCount() > 1 || callees[func].contains(func);
+            if (isCycle)
+                for (auto f : component)
+                    result.add(f);
+        }
+    }
+    return result;
+}
+
 // Marks every ordinary function [ForceInline] so the next performForceInlining inlines it into its
 // callers. Entry points, target intrinsics, `__intrinsic_asm` wrappers and [noinline] functions are
-// left alone; HLSL forbids recursion, and directly recursive functions are skipped regardless.
+// left alone, and so is every function on a call cycle (direct or mutual recursion), which cannot
+// be inlined; HLSL forbids recursion, and targets that reject it still diagnose it.
 static void markAllFunctionsForceInline(IRModule* module)
 {
+    auto recursive = findRecursiveFunctions(module);
     IRBuilder builder(module);
     for (auto inst : module->getGlobalInsts())
     {
@@ -750,29 +849,19 @@ static void markAllFunctionsForceInline(IRModule* module)
         if (func->findDecoration<IREntryPointDecoration>() ||
             func->findDecoration<IRTargetIntrinsicDecoration>() ||
             func->findDecoration<IRNoInlineDecoration>() ||
-            func->findDecoration<IRForceInlineDecoration>())
+            func->findDecoration<IRForceInlineDecoration>() || recursive.contains(func))
             continue;
-        bool skip = false;
+        // An `__intrinsic_asm` wrapper has nothing to inline.
+        bool isAsmWrapper = false;
         for (auto block : func->getBlocks())
         {
             if (as<IRGenericAsm>(block->getTerminator()))
             {
-                skip = true;
+                isAsmWrapper = true;
                 break;
             }
-            for (auto child : block->getChildren())
-            {
-                auto call = as<IRCall>(child);
-                if (call && call->getCallee() == func)
-                {
-                    skip = true;
-                    break;
-                }
-            }
-            if (skip)
-                break;
         }
-        if (!skip)
+        if (!isAsmWrapper)
             builder.addForceInlineDecoration(func);
     }
 }
@@ -809,6 +898,15 @@ static bool isOnlyStoredTo(IRInst* addr, List<IRInst*>& outStores, List<IRInst*>
 // it alive, and with them any uniform those values were loaded from. Slang's SPIR-V back end drops
 // such stores, so WGSL would bind resources the SPIR-V does not (e.g. Unity's instancing setup
 // writes `unity_InstanceID` from a cbuffer in fragment shaders that never read it). Remove them.
+// Function-typed values are diagnosed as unsupported later in the pipeline; a write-only global of
+// such a type must keep its stores so that diagnostic still fires.
+static bool isFunctionTypedStorage(IRType* type)
+{
+    while (auto arrayType = as<IRArrayTypeBase>(type))
+        type = arrayType->getElementType();
+    return as<IRFuncType>(type) != nullptr;
+}
+
 static void removeWriteOnlyWGSLGlobals(IRModule* module)
 {
     List<IRInst*> deadVars;
@@ -821,6 +919,8 @@ static void removeWriteOnlyWGSLGlobals(IRModule* module)
         auto ptrType = as<IRPtrTypeBase>(globalVar->getDataType());
         if (!ptrType ||
             (ptrType->hasAddressSpace() && ptrType->getAddressSpace() != AddressSpace::ThreadLocal))
+            continue;
+        if (isFunctionTypedStorage(ptrType->getValueType()))
             continue;
         List<IRInst*> stores;
         List<IRInst*> addresses;
@@ -917,6 +1017,8 @@ static void removeWriteOnlyWGSLGlobals(IRModule* module)
             ifElse->removeAndDeallocate();
             changed = true;
         }
+        // Also removes the then/else blocks orphaned above: DCE keeps a non-entry block only
+        // while something branches to it.
         if (changed)
             eliminateDeadCode(module);
     }
@@ -995,6 +1097,12 @@ static void removeUnusedWGSLVertexInputs(IRModule* module)
 // Removes comments and every whitespace run that is not needed to separate tokens. A single space
 // is kept between two word characters, and between punctuation that would otherwise fuse into a
 // different token (e.g. `- -` -> `--`, `> =` -> `>=`, `/ /` -> a comment).
+//
+// The input is machine-generated WGSL, which bounds the cases: it contains no string literals or
+// attribute text that could contain significant spacing, and `.` is counted as a word character
+// so that a number and a member access (`1 .5` versus `a.b`) keep their separation. The listed
+// pairs are the two-character operator tokens; `>>` is kept apart because `> >` closing nested
+// template lists must not fuse into a shift.
 static String minifyWGSLWhitespace(UnownedStringSlice text)
 {
     auto isWordChar = [](char c)
@@ -2938,7 +3046,7 @@ Result linkAndOptimizeIR(
             // WGSL, like GLSL and SPIR-V, requires an integer `switch` selector.
             SLANG_PASS(legalizeBoolSwitchForTargetsRequiringIntSwitch);
             // HLSL compares against ordinary textures; WGSL requires texture_depth_* there.
-            SLANG_PASS(inferWGSLDepthTextures);
+            SLANG_PASS(inferWGSLDepthTextures, sink);
             // Swizzled/partial storage-texel stores (`tex[p].xy = v`, `tex[p].rgba = v`) become
             // textureLoad/textureStore. Before access inference, which classifies those.
             SLANG_PASS(legalizeImageSubscript, targetRequest, sink);
@@ -2949,7 +3057,7 @@ Result linkAndOptimizeIR(
             // the uniforms behind them) can no longer be removed. It runs again after the final
             // simplifications, which can leave more globals write-only.
             SLANG_PASS(removeWriteOnlyWGSLGlobals);
-            SLANG_PASS(legalizeWGSLAtomics);
+            SLANG_PASS(legalizeWGSLAtomics, sink);
             SLANG_PASS(legalizeIRForWGSL, targetProgram, sink);
             if (targetProgram->getOptionSet().getBoolOption(
                     CompilerOptionName::VulkanUseDxPositionW))
@@ -3510,16 +3618,13 @@ Result linkAndOptimizeIR(
         }
     }
     // Keep SPIR-V and WGSL agreeing on which resources are bound (see the pass header).
-    switch (target)
-    {
-    case CodeGenTarget::SPIRV:
-    case CodeGenTarget::SPIRVAssembly:
-    case CodeGenTarget::WGSL:
+    // `-preserve-params` asks for every declared parameter to stay in the output.
+    const bool removesUnusedResources =
+        target == CodeGenTarget::SPIRV || target == CodeGenTarget::SPIRVAssembly ||
+        target == CodeGenTarget::WGSL;
+    if (removesUnusedResources &&
+        !targetProgram->getOptionSet().getBoolOption(CompilerOptionName::PreserveParameters))
         SLANG_PASS(removeUnusedResourceParams);
-        break;
-    default:
-        break;
-    }
 
     SLANG_PASS(collectMetadata, targetProgram, *metadata);
 

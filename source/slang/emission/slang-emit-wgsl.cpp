@@ -268,6 +268,8 @@ void WGSLSourceEmitter::emitFuncHeaderImpl(IRFunc* func)
     }
 }
 
+// Sets `m_readOnlyStorageTexture` for `varDecl` (clearing any stale value, including when
+// `varDecl` is not a storage texture). Called at the start of each declaration emitted.
 void WGSLSourceEmitter::noteReadOnlyStorageTexture(IRInst* varDecl)
 {
     m_readOnlyStorageTexture = false;
@@ -387,6 +389,7 @@ void WGSLSourceEmitter::emitSemanticsPrefixImpl(IRInst* inst)
 }
 
 // WGSL's natural (attribute-free) size and alignment of a host-shareable type, or false if unknown.
+// Callers treat "unknown" conservatively (they keep the explicit `@align`).
 static bool getNaturalWGSLSizeAndAlignment(IRType* type, uint32_t& outSize, uint32_t& outAlignment)
 {
     if (auto basicType = as<IRBasicType>(type))
@@ -418,7 +421,10 @@ static bool getNaturalWGSLSizeAndAlignment(IRType* type, uint32_t& outSize, uint
     }
     if (auto matrixType = as<IRMatrixType>(type))
     {
-        // WGSL `matCxR` is C columns of `vecR`. Slang emits HLSL `matrix<T,R,C>` as `matRxC`.
+        // WGSL `matCxR` is C columns of `vecR`. Slang emits HLSL `matrix<T,R,C>` with its rows
+        // and columns swapped (see `emitMatrixType`), so the Slang row count is the WGSL column
+        // count. Example: `float3x4` (3 rows, 4 columns) is emitted as `mat3x4<f32>`, which is
+        // 3 columns of `vec4<f32>`: column alignment 16, so size 48 and alignment 16.
         auto rows = as<IRIntLit>(matrixType->getRowCount());
         auto columns = as<IRIntLit>(matrixType->getColumnCount());
         uint32_t scalarSize, scalarAlignment;
@@ -446,8 +452,9 @@ static bool getNaturalWGSLSizeAndAlignment(IRType* type, uint32_t& outSize, uint
     }
     if (auto structType = as<IRStructType>(type))
     {
-        // Emitted structs keep their first member's @align and every member at Slang's offset, so
-        // their WGSL size and alignment are Slang's.
+        // Structs are emitted with an `@align` on their first member and on every member that is
+        // not at its natural offset (see `emitStructFieldAttributes`), so each member sits at
+        // Slang's offset and the struct's WGSL size and alignment equal Slang's.
         auto sizeAndAlignment = structType->findDecoration<IRSizeAndAlignmentDecoration>();
         if (!sizeAndAlignment)
             return false;
@@ -458,6 +465,13 @@ static bool getNaturalWGSLSizeAndAlignment(IRType* type, uint32_t& outSize, uint
     return false;
 }
 
+// Whether the `@align` on `field` can be omitted because WGSL's natural layout already places it at
+// `fieldOffset`, given the previous (non-void) field's Slang offset and natural size.
+//
+// This is a policy, not a pure layout fact: the first field never counts as natural (it returns
+// false), so it always keeps its `@align`. WGSL derives a struct's alignment from its members, so
+// keeping the first member's attribute preserves the struct alignment Slang computed. An unknown
+// type or missing offset also yields false (keep the attribute).
 bool WGSLSourceEmitter::isFieldAtNaturalWGSLOffset(IRStructType* structType, IRStructField* field, uint32_t fieldOffset)
 {
     IRStructField* previous = nullptr;
@@ -1707,6 +1721,48 @@ bool WGSLSourceEmitter::shouldFoldInstIntoUseSites(IRInst* inst)
 }
 
 
+// The integer literal behind `bits`, if `bits` is one (possibly behind integer casts, e.g.
+// `asfloat((uint)-1)` -> `u32(4294967295)`) and its 32-bit pattern is a non-finite f32 when
+// reinterpreted as `floatType`. Only the innermost literal's low 32 bits are inspected: the
+// casts between it and the bitcast are integer conversions to 32-bit types, which keep those bits.
+static IRIntLit* getNonFiniteFloatBits(IRType* floatType, IRInst* bits)
+{
+    auto basicType = as<IRBasicType>(floatType);
+    if (!basicType || basicType->getBaseType() != BaseType::Float)
+        return nullptr;
+    while ((bits->getOp() == kIROp_IntCast || bits->getOp() == kIROp_BuiltinCast ||
+            bits->getOp() == kIROp_BitCast) &&
+           as<IRBasicType>(bits->getDataType()) && isIntegralType(bits->getDataType()))
+        bits = bits->getOperand(0);
+    auto intLit = as<IRIntLit>(bits);
+    if (!intLit)
+        return nullptr;
+    const uint32_t value = (uint32_t)intLit->getValue();
+    if ((value & 0x7f800000u) != 0x7f800000u)
+        return nullptr;
+    return intLit;
+}
+
+bool WGSLSourceEmitter::tryEmitNonFiniteFloatBits(IRType* floatType, IRInst* bits)
+{
+    auto intLit = getNonFiniteFloatBits(floatType, bits);
+    if (!intLit)
+        return false;
+    const uint32_t value = (uint32_t)intLit->getValue();
+    if ((value & 0x007fffffu) != 0)
+    {
+        ensurePrelude(kWGSLBuiltinPreludeGetNan);
+        m_writer->emit("_slang_getNan()");
+    }
+    else
+    {
+        // The prelude's parameter is `positive`, so a set sign bit passes false.
+        ensurePrelude(kWGSLBuiltinPreludeGetInfinity);
+        m_writer->emit((value & 0x80000000u) ? "_slang_getInfinity(false)" : "_slang_getInfinity(true)");
+    }
+    return true;
+}
+
 bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOuterPrec)
 {
     EmitOpInfo outerPrec = inOuterPrec;
@@ -1715,8 +1771,11 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
     {
     case kIROp_ImageLoad:
         {
-            // From `legalizeImageSubscript`: a storage texel read for a partial store such as
-            // `tex[p].x = v`. The array layer, if any, is a separate argument (aux coord 1).
+            // `ImageLoad`/`ImageStore` only arise on WGSL from `legalizeImageSubscript`: a
+            // storage texel read for a partial store such as `tex[p].x = v`, and the store that
+            // writes the merged texel back. The array layer, if any, is a separate argument
+            // (aux coord 1; never a sample index, since storage textures are not multisampled),
+            // and the stored value is already the four-component vector `textureStore` requires.
             auto imageOp = as<IRImageLoad>(inst);
             m_writer->emit("textureLoad(");
             emitOperand(imageOp->getImage(), getInfo(EmitOp::General));
@@ -1820,34 +1879,44 @@ bool WGSLSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOu
             // A constant bit pattern that is a non-finite f32 (e.g. HLSL `asfloat(0xFFFFFFFF)`,
             // used to kill vertices with NaN positions) cannot be a WGSL const-expression: Tint
             // rejects "value nan cannot be represented as 'f32'". Produce it at runtime, as for
-            // NaN/infinity float literals.
-            // The literal may sit behind integer casts, e.g. `asfloat((uint)-1)` -> `u32(4294967295)`.
-            IRInst* bitsOperand = inst->getOperand(0);
-            while ((bitsOperand->getOp() == kIROp_IntCast || bitsOperand->getOp() == kIROp_BuiltinCast ||
-                       bitsOperand->getOp() == kIROp_BitCast) &&
-                   as<IRBasicType>(bitsOperand->getDataType()) &&
-                   isIntegralType(bitsOperand->getDataType()))
-                bitsOperand = bitsOperand->getOperand(0);
-            if (auto intLit = as<IRIntLit>(bitsOperand))
+            // NaN/infinity float literals. HLSL `asfloat` lowers to an IR `BitCast` on WGSL so
+            // that it reaches this check.
+            auto resultType = inst->getDataType();
+            if (tryEmitNonFiniteFloatBits(resultType, inst->getOperand(0)))
+                return true;
+            if (auto vectorType = as<IRVectorType>(resultType))
             {
-                auto basicType = as<IRBasicType>(inst->getDataType());
-                if (basicType && basicType->getBaseType() == BaseType::Float)
+                auto makeVector = as<IRMakeVector>(inst->getOperand(0));
+                auto elementType = vectorType->getElementType();
+                bool anyNonFinite = false;
+                if (makeVector)
                 {
-                    const uint32_t bits = (uint32_t)intLit->getValue();
-                    if ((bits & 0x7f800000u) == 0x7f800000u)
+                    for (UInt i = 0; i < makeVector->getOperandCount(); i++)
                     {
-                        if ((bits & 0x007fffffu) != 0)
-                        {
-                            ensurePrelude(kWGSLBuiltinPreludeGetNan);
-                            m_writer->emit("_slang_getNan()");
-                        }
-                        else
-                        {
-                            ensurePrelude(kWGSLBuiltinPreludeGetInfinity);
-                            m_writer->emit((bits & 0x80000000u) ? "_slang_getInfinity(false)" : "_slang_getInfinity(true)");
-                        }
-                        return true;
+                        if (getNonFiniteFloatBits(elementType, makeVector->getOperand(i)))
+                            anyNonFinite = true;
                     }
+                }
+                if (anyNonFinite)
+                {
+                    // Build the vector per component so only the non-finite ones become calls.
+                    emitType(resultType);
+                    m_writer->emit("(");
+                    for (UInt i = 0; i < makeVector->getOperandCount(); i++)
+                    {
+                        if (i != 0)
+                            m_writer->emit(", ");
+                        auto component = makeVector->getOperand(i);
+                        if (tryEmitNonFiniteFloatBits(elementType, component))
+                            continue;
+                        m_writer->emit("bitcast<");
+                        emitType(elementType);
+                        m_writer->emit(">(");
+                        emitOperand(component, getInfo(EmitOp::General));
+                        m_writer->emit(")");
+                    }
+                    m_writer->emit(")");
+                    return true;
                 }
             }
             // In WGSL there is a built-in bitcast function!

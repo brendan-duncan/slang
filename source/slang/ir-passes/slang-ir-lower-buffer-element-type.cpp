@@ -2287,7 +2287,10 @@ struct LoweredElementTypeContext
 
         // A matrix lowered to a native (transposed) storage matrix has no storage struct to address
         // into: read the whole matrix through its conversion and extract the row/element. Such
-        // matrices only live in read-only uniform buffers, so there are no stores.
+        // matrices only live in read-only uniform buffers (`tryLowerToTransposedNativeMatrix`
+        // admits only std140), so only loads are handled; a store or an escaping pointer would
+        // be left referring to the old type. A null `loweredInnerStructKey` identifies this
+        // case because the native path is the only lowering that produces no storage struct.
         if (!matrixTypeInfo->loweredInnerStructKey)
         {
             auto toLogical = matrixTypeInfo->convertLoweredToOriginal;
@@ -3472,11 +3475,7 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
         return true;
     }
 
-    // A column-major f32 `matrix<R,C>` is stored as C column vectors of R elements. That is exactly
-    // WGSL's native `matCxR` (C columns of vecR) whenever the column stride matches; in uniform
-    // buffers (std140) that is R >= 3 (16-byte columns). Slang represents the logical matrix as
-    // WGSL `matRxC`, so a load is a single `transpose()`, instead of the default storage struct of
-    // vectors that is rebuilt element by element at every use.
+    // Builds a function of type `fromType -> toType` that lowers to WGSL `transpose()`.
     IRFunc* getTransposeIntrinsic(IRBuilder& builder, IRType* fromType, IRType* toType)
     {
         auto func = builder.createFunc();
@@ -3485,6 +3484,20 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
         return func;
     }
 
+    // Lowers a column-major f32 `matrix<R,C>` in a std140 uniform buffer to a native WGSL matrix.
+    // The buffer stores C column vectors of R elements, which is exactly WGSL's native `matCxR` (C
+    // columns of vecR) whenever the column stride matches; in std140 that is R >= 3 (16-byte
+    // columns), the condition tested below. Slang represents the logical matrix as WGSL `matRxC`,
+    // so a load is a single `transpose()`, instead of the default storage struct of vectors that
+    // is rebuilt element by element at every use.
+    //
+    // Returns false, leaving `info` untouched, when any condition fails; the caller then uses the
+    // default lowering. On success `info` converts between the logical matrix and a storage matrix
+    // (`loweredInnerStructKey` stays null: there is no storage struct; see the row-access
+    // lowering, which tests that to recognize this case).
+    //
+    // The storage matrix is a different IR type from the logical one (the pass skips conversion
+    // for equal types), which is why it carries its own layout tag below.
     bool tryLowerToTransposedNativeMatrix(IRMatrixType* matrixType, TypeLoweringConfig config, LoweredElementTypeInfo& info)
     {
         if (getIntVal(matrixType->getLayout()) != SLANG_MATRIX_LAYOUT_COLUMN_MAJOR)
@@ -3499,14 +3512,18 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
 
         IRBuilder builder(matrixType);
         builder.setInsertAfter(matrixType);
-        // The storage matrix is tagged row-major: for a square matrix it would otherwise be the very
-        // same IR type as the logical matrix, and the pass would skip the conversion. WGSL emission
-        // ignores the layout operand.
+        // The storage matrix needs an IR type of its own: tagged row-major it would be the same
+        // type as a logical `row_major` matrix of the transposed shape (and, when square, as the
+        // logical matrix itself), and the pass keys its lowering by type, so the two buffers'
+        // conversions would be mixed up. `kNativeStorageMatrixLayout` is used by no logical
+        // matrix; layout code treats it as row-major (C rows of R elements, the WGSL `matCxR`
+        // memory layout) and WGSL emission ignores the layout operand.
+        static const IRIntegerValue kNativeStorageMatrixLayout = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR + 1;
         auto storageType = builder.getMatrixType(
             matrixType->getElementType(),
             matrixType->getColumnCount(),
             matrixType->getRowCount(),
-            builder.getIntValue(matrixType->getLayout()->getDataType(), SLANG_MATRIX_LAYOUT_ROW_MAJOR));
+            builder.getIntValue(matrixType->getLayout()->getDataType(), kNativeStorageMatrixLayout));
 
         auto toLogical = getTransposeIntrinsic(builder, storageType, matrixType);
         auto toStorage = getTransposeIntrinsic(builder, matrixType, storageType);
@@ -3565,10 +3582,13 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
             if (vectorType)
                 info.loweredType =
                     builder.getVectorType(info.loweredType, vectorType->getElementCount());
+            // `BuiltinCast` converts `bool` to `u32` as 0/1 and `u32` to `bool` as `!= 0` (any
+            // nonzero word reads as true), as HLSL `bool` buffers do.
             info.convertLoweredToOriginal = kIROp_BuiltinCast;
             info.convertOriginalToLowered = kIROp_BuiltinCast;
             return info;
         }
+        // Not a leaf conversion: a column-major f32 matrix in std140 may be stored natively.
         if (auto matrixType = as<IRMatrixType>(type))
         {
             LoweredElementTypeInfo info = {};

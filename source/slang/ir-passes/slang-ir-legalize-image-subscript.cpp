@@ -64,7 +64,10 @@ void legalizeStore(
     IRTextureType* textureType = as<IRTextureType>(imageSubscript->getImage()->getFullType());
     SLANG_ASSERT(textureType);
     // A `unorm`/`snorm` texel type is the attributed vector type: look through the attribute, or
-    // `vector4Type` would be a vector of vectors.
+    // `vector4Type` would be a vector of vectors. `imageElementType` is the plain element vector
+    // from here on. Dropping the attribute is lossless for the code below, which only builds
+    // vectors, swizzles and image load/store operands, none of which depend on how the texel is
+    // converted to or from storage.
     auto imageElementType = dropNormAttributes(
         cast<IRPtrTypeBase>(imageSubscript->getDataType())->getValueType());
     auto vectorBaseType = getIRVectorBaseType(imageElementType);
@@ -213,7 +216,12 @@ void legalizeStore(
             // any user-defined type.
             SLANG_ASSERT(imageElementType->getOp() == kIROp_VectorType);
             Array<IRInst*, 4> indices;
+            // WGSL only: there the read of the old texel would also force read_write access.
+            // Other targets keep the load/swizzle-set/store sequence.
+            // The loop below both collects `indices` and checks that the swizzle is the identity
+            // `.xyzw` prefix (so every texel component is replaced, in order).
             bool writesWholeTexel =
+                isWGPUTarget(target) &&
                 swizzledStore->getElementCount() == (UInt)getIRVectorElementSize(imageElementType);
             for (UInt i = 0; i < swizzledStore->getElementCount(); i++)
             {
@@ -225,7 +233,8 @@ void legalizeStore(
             if (writesWholeTexel)
             {
                 // `tex[p].rgba = v` replaces every component in order: a plain store, with no read
-                // of the old texel (which would also force read_write access on WGSL).
+                // of the old texel. A texture with fewer than four components is stored through
+                // a four-component vector, so `v` is widened with a vector reshape.
                 newValue = swizzledStore->getSource();
                 if (getIRVectorElementSize(imageElementType) != 4)
                     newValue = builder.emitVectorReshape(vector4Type, newValue);

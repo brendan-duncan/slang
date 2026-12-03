@@ -26,6 +26,9 @@ public:
         SLANG_OVERRIDE;
     virtual void emitFuncHeaderImpl(IRFunc* func) SLANG_OVERRIDE;
     virtual void emitSimpleValueImpl(IRInst* inst) SLANG_OVERRIDE;
+    // Emits a runtime NaN/infinity for a bitcast of a constant non-finite bit pattern to f32.
+    bool tryEmitNonFiniteFloatBits(IRType* floatType, IRInst* bits);
+
     virtual bool tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inOuterPrec) SLANG_OVERRIDE;
     virtual bool tryEmitInstStmtImpl(IRInst* inst) SLANG_OVERRIDE;
     virtual void emitTempModifiers(IRInst* temp) SLANG_OVERRIDE;
@@ -101,22 +104,29 @@ private:
 
     RefPtr<ShaderExtensionTracker> m_extensionTracker;
 private:
-    // Field keys of the structs that are entry-point inputs or outputs. Only these may carry WGSL
-    // IO attributes (@location, @builtin, @interpolate); an internal struct that merely reuses a
-    // varying declaration (e.g. Shader Graph's unpacked `Varyings`) must not, or Tint rejects
-    // duplicate locations and @interpolate without @location.
+    // True when `inst` is the key of a field of a struct that is an entry-point input or output.
+    // Only these may carry WGSL IO attributes (@location, @builtin, @interpolate); an internal
+    // struct that merely reuses a varying declaration (e.g. Shader Graph's unpacked `Varyings`)
+    // must not, or Tint rejects duplicate locations and @interpolate without @location.
+    //
+    // The set of keys is collected on the first query and never invalidated, so no struct or
+    // entry point may be created or retyped during emission.
     bool isEntryPointIOStructKey(IRInst* inst);
+    bool m_entryPointIOKeysCollected = false;
+    HashSet<IRInst*> m_entryPointIOStructKeys;
 
     // True when WGSL's natural layout places `field` at `fieldOffset`, so no @align is needed.
     bool isFieldAtNaturalWGSLOffset(IRStructType* structType, IRStructField* field, uint32_t fieldOffset);
-    bool m_entryPointIOKeysCollected = false;
 
-    // Set while declaring a global or parameter that is a never-written RWTexture (see
-    // inferWGSLStorageTextureAccess); the next storage texture type is emitted with `read` access.
+    // Protocol between the declaration emitters and `emitSimpleTypeImpl`: set (and reset, for a
+    // declaration that is not a storage texture) by `noteReadOnlyStorageTexture` when a global,
+    // variable or parameter declaration is a never-written RWTexture (see
+    // inferWGSLStorageTextureAccess, which records that as a read-only memory qualifier). The
+    // next storage texture type emitted for that same declaration is given `read` access, and
+    // consuming it clears the flag. A texture type must therefore not be emitted between the
+    // `note` call and the declaration's own type.
     bool m_readOnlyStorageTexture = false;
     void noteReadOnlyStorageTexture(IRInst* varDecl);
-    HashSet<IRInst*> m_entryPointIOStructKeys;
-
 };
 
 } // namespace Slang

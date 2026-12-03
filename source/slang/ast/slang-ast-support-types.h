@@ -162,7 +162,8 @@ FIDDLE() namespace Slang
         kConversionCost_GeneralConversion = 900,
 
         // HLSL implicit vector truncation (`float3 v = someFloat4;`, `float f = someFloat4;`).
-        // DXC/FXC accept it with a warning; it ranks below every other implicit conversion.
+        // DXC/FXC accept it with a warning (E30081 here); it ranks below every other implicit
+        // conversion but below `kConversionCost_Explicit`.
         kConversionCost_VectorTruncate = 1500,
 
         // This is the cost of an explicit conversion, which should
