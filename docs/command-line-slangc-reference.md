@@ -750,6 +750,16 @@ Sets the target CPU for the LLVM target, enabling the extensions and features of
 Sets a comma-separates list of architecture-specific features for the LLVM targets. 
 
 
+<a id="min-precision-as-32bit"></a>
+### -min-precision-as-32bit
+Compile 16-bit types at 32 bits: the HLSL minimum-precision types (min16float, min16int, ...), which Slang treats as 16-bit types, and half, int16_t and uint16_t. Matches HLSL compilers that do not enable native 16-bit types. 
+
+
+<a id="wgsl-minify"></a>
+### -wgsl-minify
+Minify emitted WGSL: give internal identifiers short names and remove redundant whitespace and comments. Entry-point names, bindings and locations are unchanged. 
+
+
 
 <a id="downstream"></a>
 ## Downstream
@@ -1024,6 +1034,11 @@ Enable experimental compiler passes
 <a id="gec"></a>
 ### -Gec
 Enable additional backwards-compatibility features for legacy HLSL inputs. See the user guide's HLSL backwards compatibility section for the supported behavior. 
+
+
+<a id="inline-all-functions"></a>
+### -inline-all-functions
+Inline every function into its callers before optimization, except recursive (directly or mutually) functions. 
 
 
 <a id="fhlsl-methods-mutating-by-default"></a>

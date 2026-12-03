@@ -1047,6 +1047,8 @@ Compound Capabilities
 
 `atomic_glsl_hlsl_cuda_metal`
 > (All implemented targets) Capabilities required to use atomic operations
+> The name lists the original targets; the alias also covers `wgsl` (use sites list it in their
+> `[require(...)]` target sets).
 
 `atomic_glsl_hlsl_nvapi_cuda5_int64`
 > (All implemented targets) Capabilities required to use atomic operations of int64 (cuda_sm_5 tier atomics)

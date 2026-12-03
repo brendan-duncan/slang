@@ -34,7 +34,7 @@ The system-value semantics are translated to the following WGSL code.
 | SV_GroupThreadID | `@builtin(local_invocation_id)` |
 | SV_InnerCoverage | *Not supported* |
 | SV_InsideTessFactor | *Not supported* |
-| SV_InstanceID | `@builtin(instance_index)` |
+| SV_InstanceID | `@builtin(instance_index)` (vertex-stage input only, see note below) |
 | SV_IntersectionAttributes | *Not supported* |
 | SV_IsFrontFace | `@builtin(front_facing)` |
 | SV_OutputControlPointID | *Not supported* |
@@ -49,7 +49,7 @@ The system-value semantics are translated to the following WGSL code.
 | SV_StencilRef | *Not supported* |
 | SV_Target<N> | *Not supported* |
 | SV_TessFactor | *Not supported* |
-| SV_VertexID | `@builtin(vertex_index)` |
+| SV_VertexID | `@builtin(vertex_index)` (vertex-stage input only, see note below) |
 | SV_ViewID | *Not supported* |
 | SV_ViewportArrayIndex | *Not supported* |
 | SV_VulkanInstanceID | `@builtin(instance_index)` |
@@ -59,6 +59,10 @@ The system-value semantics are translated to the following WGSL code.
 _Note_ that `@builtin(instance_index)` counts from `firstInstance`, so `SV_InstanceID` includes the
 base instance on WGSL, unlike on D3D, SPIR-V and Metal. WGSL has no base-instance builtin to
 subtract, and `SV_StartInstanceLocation` is not supported.
+
+_Note_ that, as in HLSL, `SV_InstanceID` and `SV_VertexID` are system values only as vertex-stage inputs.
+When used on a vertex-stage output or a fragment-stage input (for example to pass the instance ID down to the fragment stage),
+they are treated as ordinary interpolants and are declared with `@location` instead of `@builtin`.
 
 
 Supported HLSL features when targeting WGSL
@@ -104,8 +108,16 @@ AppendStructuredBuffer with element type T translates to two bindings in the `st
 Interlocked operations
 ----------------------
 
-The InterlockedAdd, InterlockedAnd, etc... functions are not supported when targeting WGSL.
-Instead, operations on [`Atomic<T>`](https://shader-slang.com/stdlib-reference/types/atomic-0/index) types should be used.
+The HLSL `InterlockedAdd`, `InterlockedAnd`, etc... functions are supported on 32-bit integers when targeting WGSL,
+in addition to operations on [`Atomic<T>`](https://shader-slang.com/stdlib-reference/types/atomic-0/index) types.
+WGSL only allows atomic operations on `atomic<u32>` and `atomic<i32>` memory, so Slang retypes every `groupshared` variable
+and every buffer that is used with an `Interlocked*` function to the corresponding WGSL atomic type. This includes struct fields
+and arrays of integers, and a `RWByteAddressBuffer`, which becomes `array<atomic<u32>>`.
+Ordinary loads and stores of such memory are emitted as `atomicLoad` and `atomicStore`.
+`Load`/`Load2`/`Load3`/`Load4` and `Store`/`Store2`/`Store3`/`Store4` on a `RWByteAddressBuffer` with 32-bit element types are split into one atomic access per word.
+
+A `RWByteAddressBuffer` that is also accessed with other types, such as 16-bit values or `Load<T>`/`Store<T>` of a struct type, is left as non-atomic `array<u32>`.
+Atomic operations on 64-bit integers, floating-point values and 16-bit values remain unsupported (see the table above).
 
 
 Entry Point Parameter Handling
@@ -117,6 +129,12 @@ Slang performs several transformations on entry point parameters when targeting 
 - Varying input parameters are packed into a single struct type.
 - System value semantics are translated to WGSL built-ins. (See the `@builtin` attribute, and the table above.)
 - Parameters without semantics are given automatic location indices. (See the `@location` attribute.)
+- `SV_InstanceID` and `SV_VertexID` are translated to built-ins only as vertex-stage inputs; elsewhere they are ordinary interpolants with a `@location`.
+
+### Option: `-wgsl-minify`
+
+The `-wgsl-minify` option (`CompilerOptionName::WGSLMinify`) shortens internal identifiers and removes redundant whitespace and comments in the emitted WGSL.
+Entry point names, resource bindings and locations are preserved.
 
 ### Limitation: `isParameterLocationUsed` for varying inputs
 
@@ -135,8 +153,27 @@ Write-only Textures
 ---------------
 
 Many image formats supported by WebGPU can only be accessed in a compute shader as a write-only image.
-Use the `WTexture2D` type (similar to `RWTexture2D`) to write to an image when possible.
+Slang infers the WGSL storage texture access mode of `RWTexture*` resources from how the shader uses them:
+a texture that is never read is declared `write`, a texture that is never written is declared `read`, and
+a texture that is both read and written is declared `read_write`.
+If Slang cannot analyze every use of a texture, for example when it is passed through a function that Slang cannot specialize,
+it keeps the declared access, so use the `WTexture2D` type (similar to `RWTexture2D`) to request a write-only image explicitly.
 The write-only texture types are also supported when targeting HLSL/GLSL/SPIR-V/Metal and CUDA.
+
+
+Depth textures
+--------------
+
+WGSL distinguishes `texture_depth_*` from regular float textures. When a texture is sampled with a comparison sampler
+(`SamplerComparisonState`, e.g. `SampleCmp`), Slang declares it as a `texture_depth_*` type.
+Other operations on such a texture, namely `SampleLevel`, `Sample`, `Load` and `Gather`, are rewritten to the equivalent depth-texture forms.
+`SampleBias` and `SampleGrad` have no depth-texture equivalent in WGSL and produce error 55220 (`wgsl-depth-texture-unsupported-operation`).
+
+
+Groupshared initializers
+------------------------
+
+WGSL does not allow initializers on `var<workgroup>` variables. As in other HLSL compilers, an initializer on a `groupshared` variable is ignored, and Slang issues warning 30699.
 
 
 Pointers
