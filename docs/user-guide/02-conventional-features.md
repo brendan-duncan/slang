@@ -39,6 +39,8 @@ The following integer types are provided:
 
 All targets support the 32-bit `int` and `uint` types, but support for the other types depends on the capabilities of each target platform.
 
+For HLSL compatibility, Slang also accepts the minimum-precision types `min16int`, `min16uint` and `min12int`. Slang treats these as 16-bit integer types (`min12int` is an alias of the 16-bit type). On targets without 16-bit integer support, or when `-min-precision-as-32bit` is specified, they are compiled as 32-bit integers.
+
 Integer literals can be decimal, hexadecimal, or binary. An integer literal can be explicitly made unsigned
 with the `u` suffix, and explicitly made 64-bit with the `ll` suffix. The type of a decimal non-suffixed integer literal is the first integer type from
 the list [`int`, `int64_t`] which can represent the specified literal value. If the value cannot fit, the literal is represented as
@@ -58,6 +60,8 @@ The following floating-point types are provided:
 | `double`      | 64-bit floating-point number |
 
 All targets support the 32-bit `float`, but support for the other types depends on the capabilities of each target platform.
+
+For HLSL compatibility, Slang also accepts the minimum-precision types `min16float` and `min10float`, which it treats as `half`. HLSL compilers such as DXC treat these as 32-bit types unless `-enable-16bit-types` is given. To get that behavior, pass the `-min-precision-as-32bit` option (`CompilerOptionName::MinPrecisionAs32Bit`). This option lowers the minimum-precision types to 32-bit, and also lowers `half`, `int16_t` and `uint16_t` everywhere in the program to 32 bits.
 
 Floating-point literals can be decimal or hexadecimal. The default literal type is `float`, with an
 optional `f` suffix. The `h`/`hf`/`fh` suffixes denote `half` literals, and the `l`/`lf`/`fl` suffixes
