@@ -4018,8 +4018,8 @@ err(
 warning(
     "groupshared-initializer-ignored",
     30699,
-    "initializer of groupshared variable '~decl:Decl' is ignored",
-    span { loc = "decl:Decl", message = "initializer of groupshared variable '~decl' is ignored (HLSL)" }
+    "groupshared variable initializer ignored",
+    span { loc = "decl:Decl", message = "the initializer of groupshared variable '~decl' is ignored, as in other HLSL compilers; initialize it in the shader body instead" }
 )
 
 err(
@@ -6220,6 +6220,20 @@ err(
     55213,
     "'String' is not supported on this target",
     span { loc = "location", message = "the 'String' type and its operations are not supported when generating kernel code for this target; use 'NativeString' for a null-terminated string, or compile for a host target" }
+)
+
+err(
+    "wgsl-depth-texture-unsupported-operation",
+    55219,
+    "operation not supported on a depth texture",
+    span { loc = "location", message = "this texture is sampled with comparison, so it is a depth texture in WGSL, which does not support '~operation'" }
+)
+
+err(
+    "wgsl-atomic-unsupported-type",
+    55220,
+    "atomic operation on an unsupported type",
+    span { loc = "location", message = "WGSL atomics operate only on 32-bit integers, but this atomic operation is on '~type:IRInst'" }
 )
 
 err(

@@ -345,7 +345,10 @@ public:
     String getName(IRInst* inst);
 
     /// When set, user identifiers (name hints and temporaries) are emitted as short generated names.
-    /// Entry points, intrinsics and builtin variables keep their names.
+    /// Entry points, intrinsics and builtin variables keep their names. Only renaming lives here
+    /// (in the base emitter because naming is done by `generateName`; the WGSL emitter turns it
+    /// on); whitespace and comment removal for `-wgsl-minify` is a text pass over the final
+    /// output in `slang-emit.cpp` (`minifyWGSLWhitespace`).
     bool m_minifyNames = false;
     Index m_minifiedNameCounter = 0;
     /// Occurrence count per name hint, so repeated hints hash to distinct names.

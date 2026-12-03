@@ -2937,6 +2937,11 @@ protected:
     /// resolve collisions, so they can disagree with the layout that reflection reports.
     virtual bool useLayoutLocationForVertexInputs() const { return false; }
 
+    /// Whether a fixed-size array of scalars or vectors used as a varying is split into one
+    /// varying per element when entry-point structs are flattened (for targets that cannot put
+    /// an interface location on an array).
+    virtual bool splitsVaryingArrays() const { return false; }
+
     /// Mark the field that holds a fragment shader's non-struct return value as color output
     /// `targetIndex` (`SV_Target<targetIndex>`).
     virtual void addFragmentShaderReturnValueDecoration(
@@ -3614,10 +3619,15 @@ private:
             return as<IRStructField>(node)->getFieldType();
         }
 
-        // Whom node maps to inside target flatStruct
+        // Whom node maps to inside target flatStruct. Null for a struct-typed member (which is
+        // represented by its children in `members`) and for an array member (see below).
         IRStructField* targetMapping;
 
-        // For a fixed-size array of scalars/vectors, the flat-struct field of each element.
+        // For a fixed-size array of scalars/vectors split by `findSplitVaryingArrayType`, the
+        // flat-struct field of each element, in element order. A node is one of three kinds:
+        // a leaf (`targetMapping` set), a struct (children in `members`), or a split array
+        // (`elementMappings` non-empty, no children); the copy code tests `elementMappings`
+        // before `targetMapping`.
         List<IRStructField*> elementMappings;
 
         auto begin() { return members.begin(); }
@@ -3757,13 +3767,30 @@ private:
         }
     };
 
-    // A fixed-size array of scalars/vectors used as a varying (`float4 offset[3] : TEXCOORD1`).
-    // WGSL cannot put @location on an array, so such a field is split into one field per element
-    // with consecutive semantic indices and varying offsets, as D3D and SPIR-V lay it out.
-    static IRArrayType* getVaryingArrayInfo(IRType* type)
+    // A fixed-size array of scalars/vectors used as a varying (`float4 offset[3] : TEXCOORD1`),
+    // on a target that splits them (see `splitsVaryingArrays`). Such a field becomes one field
+    // per element with consecutive semantic indices and varying offsets, as D3D and SPIR-V lay
+    // it out. Arrays longer than any target's varying budget are left alone, so the target
+    // reports them instead of this pass creating a field per element. One location per element
+    // holds for scalar and vector elements only, which is why matrices are not split.
+    //
+    // Returns the array type if `type` is such an array, else null.
+    IRArrayType* findSplitVaryingArrayType(IRStructField* field) const
     {
-        auto arrayType = as<IRArrayType>(type);
+        static const IRIntegerValue kMaxSplitVaryingArrayLength = 32;
+        if (!splitsVaryingArrays())
+            return nullptr;
+        // System values are builtins, not locations; an arrayed one (e.g. `SV_ClipDistance` as
+        // WGSL `clip_distances`) stays an array.
+        if (auto semantic = field->getKey()->findDecoration<IRSemanticDecoration>())
+        {
+            if (semantic->getSemanticName().startsWithCaseInsensitive(toSlice("sv_")))
+                return nullptr;
+        }
+        auto arrayType = as<IRArrayType>(field->getFieldType());
         if (!arrayType || !as<IRIntLit>(arrayType->getElementCount()))
+            return nullptr;
+        if (getIntVal(arrayType->getElementCount()) > kMaxSplitVaryingArrayLength)
             return nullptr;
         auto element = arrayType->getElementType();
         if (!as<IRBasicType>(element) && !as<IRVectorType>(element))
@@ -3839,7 +3866,7 @@ private:
             }
 
             // Varying arrays: one flat field per element.
-            if (auto arrayType = getVaryingArrayInfo(oldField->getFieldType()))
+            if (auto arrayType = findSplitVaryingArrayType(oldField))
             {
                 const IRIntegerValue count = getIntVal(arrayType->getElementCount());
                 for (IRIntegerValue i = 0; i < count; i++)
@@ -3850,6 +3877,12 @@ private:
                         StringBuilder name;
                         name << nameHint->getName() << "_" << i;
                         builder.addNameHintDecoration(newKey, name.getUnownedSlice());
+                    }
+                    // Each element keeps the array's interpolation mode (`nointerpolation`, ...).
+                    for (auto decoration : oldKey->getDecorations())
+                    {
+                        if (as<IRInterpolationModeDecoration>(decoration))
+                            cloneDecoration(decoration, newKey);
                     }
                     auto newField = builder.createStructField(dst, newKey, arrayType->getElementType());
                     if (fieldSemanticDecoration)
@@ -3925,16 +3958,16 @@ private:
         HashSet<IRStructField*>& varsWithSemanticInfo)
     {
         // Find all values inside struct that need flattening and legalization.
-        bool hasStructTypeMembers = false;
+        bool hasFlattenableMembers = false;
         for (auto field : src->getFields())
         {
-            if (as<IRStructType>(field->getFieldType()) || getVaryingArrayInfo(field->getFieldType()))
+            if (as<IRStructType>(field->getFieldType()) || findSplitVaryingArrayType(field))
             {
-                hasStructTypeMembers = true;
+                hasFlattenableMembers = true;
                 break;
             }
         }
-        if (!hasStructTypeMembers)
+        if (!hasFlattenableMembers)
             return src;
 
         // We need to:
@@ -5253,6 +5286,9 @@ public:
 protected:
     bool useLayoutLocationForVertexInputs() const SLANG_OVERRIDE { return true; }
 
+    // WGSL cannot put @location on an array.
+    bool splitsVaryingArrays() const SLANG_OVERRIDE { return true; }
+
     SystemValueInfo getSystemValueInfo(
         String inSemanticName,
         String* optionalSemanticIndex,
@@ -5570,7 +5606,9 @@ protected:
         }
 
         // A fragment-stage SV_InstanceID/SV_VertexID is an interpolant written by the vertex
-        // stage (it was given a varying location during parameter binding), not a builtin.
+        // stage (it was given a varying location during parameter binding), not a builtin. See
+        // `demoteInterstageSystemValueSemantic` for how the three places that apply this rule fit
+        // together.
         if (entryPoint.entryPointDecor->getProfile().getStage() == Stage::Fragment)
         {
             List<SystemValLegalizationWorkItem> kept;
@@ -5701,9 +5739,16 @@ void legalizeEntryPointVaryingParamsForMetal(
 }
 
 // In HLSL, `SV_InstanceID` and `SV_VertexID` are system values only as vertex-stage inputs. On a
-// vertex output or a fragment input (Unity passes the instance ID down this way) they are ordinary
-// interpolants, which WGSL must declare with @location, not @builtin(instance_index). Rename such
-// semantics to a user semantic so they are legalized like any other varying.
+// vertex output or a fragment input they are ordinary interpolants, which WGSL must declare with
+// @location, not @builtin(instance_index). Rename such semantics to a user semantic so they are
+// legalized like any other varying.
+//
+// The same rule is applied in three places, which must agree for every stage, direction and
+// nesting: parameter binding assigns such a vertex output / fragment input a varying location;
+// this renaming gives it a user semantic (a distinct `SLANG_INTERSTAGE_*` name is used so the
+// vertex output and fragment input still match each other by semantic); and the fragment-stage
+// filter in `collectSystemValFromEntryPoint` drops the leftover fragment-input work items. A mismatch
+// yields a duplicate or missing @location.
 static void demoteInterstageSystemValueSemantic(IRBuilder& builder, IRInst* inst)
 {
     // An inst can carry the same semantic decoration more than once; replace all of them.
@@ -5778,10 +5823,14 @@ void legalizeEntryPointVaryingParamsForWGSL(
 
     // WGSL fragment outputs are @location fields of the return value, and the WGSL legalization
     // only maps `SV_TargetN` on struct fields. Fold fragment `out` parameters (HLSL's
-    // `out float4 c : SV_Target0`) into a return struct first, as Metal does.
-    // Vertex `out` parameters (Shader Graph's MotionVectors pass writes `out PackedVaryings` and
-    // `out PackedMotionVectorPassVaryings`) are folded the same way; a vertex shader that already
-    // returns its outputs is left alone.
+    // `out float4 c : SV_Target0`) into a return struct first, as Metal does, reusing the
+    // Metal routine (its logic is not Metal-specific). Vertex `out` parameters are folded the
+    // same way; a vertex shader that already returns its outputs is left alone.
+    //
+    // The fragment call is unconditional because the routine itself returns early when there
+    // is no `out` parameter (a by-value fragment return is not wrapped again). The vertex call
+    // is guarded because the routine would otherwise also rewrap a by-value struct return,
+    // which WGSL does not need.
     for (auto& e : entryPoints)
     {
         const auto stage = e.entryPointDecor->getProfile().getStage();

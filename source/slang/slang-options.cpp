@@ -1059,6 +1059,17 @@ void initCommandOptions(CommandOptions& options)
          "-llvm-features",
          "-llvm-features <a1,+enable,-disable,...>",
          "Sets a comma-separates list of architecture-specific features for the LLVM targets."},
+        {OptionKind::MinPrecisionAs32Bit,
+         "-min-precision-as-32bit",
+         nullptr,
+         "Compile 16-bit types at 32 bits: the HLSL minimum-precision types (min16float, "
+         "min16int, ...), which Slang treats as 16-bit types, and half, int16_t and uint16_t. "
+         "Matches HLSL compilers that do not enable native 16-bit types."},
+        {OptionKind::WGSLMinify,
+         "-wgsl-minify",
+         nullptr,
+         "Minify emitted WGSL: give internal identifiers short names and remove redundant "
+         "whitespace and comments. Entry-point names, bindings and locations are unchanged."},
     };
 
     _addOptions(makeConstArrayView(targetOpts), options);
@@ -1289,19 +1300,11 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Enable additional backwards-compatibility features for legacy HLSL inputs. See the "
          "user guide's HLSL backwards compatibility section for the supported behavior."},
-        {OptionKind::MinPrecisionAs32Bit,
-         "-min-precision-as-32bit",
-         nullptr,
-         "Compile HLSL minimum-precision types (min16float, min16int, ...) at 32-bit precision, "
-         "as DXC does without -enable-16bit-types. Also lowers half and 16-bit integers to 32 bits."},
-        {OptionKind::WGSLMinify,
-         "-wgsl-minify",
-         nullptr,
-         "Minify emitted WGSL by renaming internal identifiers and removing redundant whitespace."},
         {OptionKind::InlineAllFunctions,
          "-inline-all-functions",
          nullptr,
-         "Inline every ordinary function into its callers before optimization (as DXC does)."},
+         "Inline every function into its callers before optimization, except recursive "
+         "(directly or mutually) functions."},
         {OptionKind::HLSLMethodsMutatingByDefault,
          "-fhlsl-methods-mutating-by-default",
          nullptr,

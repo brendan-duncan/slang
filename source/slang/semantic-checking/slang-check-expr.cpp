@@ -3922,6 +3922,14 @@ Expr* SemanticsVisitor::CheckExpr(Expr* uncheckedExpr)
     return checkedExpr;
 }
 
+// Decides whether an l-value of scalar type `a` may be passed where `b` is expected.
+//
+// Two different questions are answered depending on `allowArithmeticConversion`:
+//  * always: can the l-value be reinterpreted in place (same-size integer types)?
+//  * when `allowArithmeticConversion` (HLSL): can it be copied in and out through a temporary?
+//    That is only safe because `lowerLValueCast` routes every conversion that is not an in-place
+//    reinterpretation through a temporary, so this function must not be extended to conversions
+//    that `lowerLValueCast` cannot perform that way.
 static bool _canLValueCoerceScalarType(Type* a, Type* b, bool allowArithmeticConversion)
 {
     auto basicTypeA = as<BasicExpressionType>(a);
@@ -3949,7 +3957,10 @@ static bool _canLValueCoerceScalarType(Type* a, Type* b, bool allowArithmeticCon
         // copy-in/copy-out semantics (e.g. a `float3` passed to an `inout half3`, or a `uint`
         // passed to a `float` out-parameter of `GetDimensions`). `lowerLValueCast` already routes
         // non-reinterpretable conversions through a temporary. `bool` converts the same way
-        // (e.g. a `float` field passed to an `inout bool`, as VFX Graph's generated code does).
+        // (e.g. a `float` field passed to an `inout bool`).
+        //
+        // `kArithmetic` covers the numeric types only; `bool` is not arithmetic, so it is added
+        // to the "convertible" test separately.
         const auto kArithmetic = BaseTypeInfo::Flag::Integer | BaseTypeInfo::Flag::FloatingPoint;
         const bool aConvertible = (infoA.flags & kArithmetic) || basicTypeA->getBaseType() == BaseType::Bool;
         const bool bConvertible = (infoB.flags & kArithmetic) || basicTypeB->getBaseType() == BaseType::Bool;
@@ -3961,6 +3972,8 @@ static bool _canLValueCoerceScalarType(Type* a, Type* b, bool allowArithmeticCon
     return false;
 }
 
+// Vector/matrix wrapper over `_canLValueCoerceScalarType`; see it for the meaning of
+// `allowArithmeticConversion`.
 static bool _canLValueCoerce(Type* a, Type* b, bool allowArithmeticConversion)
 {
     // We can *assume* here that if they are coercable, that dimensions of vectors
@@ -4811,6 +4824,12 @@ Type* SemanticsExprVisitor::coerceOperandsOfBuiltinBinaryExpr(
     // e.g. `float4 + float2` is a `float2` addition. Truncate through the implicit vector
     // truncation conversion, which emits that warning, then coerce as usual. Without this the
     // two "vector op scalar" overloads tie and the call is ambiguous.
+    //
+    // Vectors whose element counts are not constants (generic sizes) skip this block and keep the
+    // ordinary overload-resolution behavior. After truncation both counts are equal, so the
+    // recursive call below cannot take this branch again. `longer` aliases `leftArg` or
+    // `rightArg` (the by-value parameters), so the recursion sees the truncated operand.
+    if (getSourceLanguage() == SourceLanguage::HLSL)
     {
         auto leftVec = as<VectorExpressionType>(leftArg->type.type);
         auto rightVec = as<VectorExpressionType>(rightArg->type.type);

@@ -1375,20 +1375,21 @@ typedef uint32_t SlangSizeT;
         // target has no downstream tool.
         ValidateWithDownstreamCompiler = 165,
 
-        // `bool`: Compile HLSL minimum-precision types (`min16float`, `min10float`, `min16int`,
-        // `min12int`, `min16uint`) at 32-bit precision, as DXC does when 16-bit types are not
-        // enabled. The types stay distinct from `float`/`int`/`uint` for overload resolution and
-        // are lowered to 32-bit after linking. Also lowers any other `half`/16-bit integer to 32
-        // bits, for targets (such as WGSL without `enable f16`) where those are unavailable.
+        // `bool`: Compile 16-bit types at 32 bits: the HLSL minimum-precision types (`min16float`,
+        // `min10float`, `min16int`, `min12int`, `min16uint`, which Slang treats as `half`,
+        // `int16_t` and `uint16_t`) and those types themselves. They stay distinct from
+        // `float`/`int`/`uint` for overload resolution and are lowered to 32 bits after linking,
+        // matching HLSL compilers that do not enable native 16-bit types.
         MinPrecisionAs32Bit = 166,
 
         // `bool`: Minify emitted WGSL: rename non-interface identifiers to short names and drop
         // redundant whitespace. Entry-point names, bindings and interface locations are preserved.
         WGSLMinify = 167,
 
-        // `bool`: Inline every ordinary function into its callers before optimization, as DXC does.
-        // Lets constant folding and dead-code elimination see through call boundaries, at the cost
-        // of duplicating code for functions with many call sites. Experimental, size-oriented.
+        // `bool`: Inline every function into its callers before optimization, except recursive
+        // (directly or mutually) functions. Lets
+        // constant folding and dead-code elimination see through call boundaries, at the cost of
+        // duplicating code for functions with many call sites. Experimental, size-oriented.
         InlineAllFunctions = 168,
 
         // Do not assign an explicit value to CountOf. It must remain one past the last option,

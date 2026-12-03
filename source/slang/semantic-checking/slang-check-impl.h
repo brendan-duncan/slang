@@ -2493,6 +2493,17 @@ public:
     /// via a user-definition.
     /// (3) `nullptr` to signify that the case is unhandled and should be handled
     ///
+    /// HLSL only: coerce a vector to a narrower vector or a scalar by keeping its leading
+    /// components (DXC/FXC implicit truncation). Returns false when it does not apply.
+    bool _tryCoerceByHLSLVectorTruncation(
+        CoercionSite site,
+        Type* toType,
+        Expr** outToExpr,
+        QualType fromType,
+        Expr* fromExpr,
+        DiagnosticSink* sink,
+        ConversionCost* outCost);
+
     bool _coerce(
         CoercionSite site,
         Type* toType,

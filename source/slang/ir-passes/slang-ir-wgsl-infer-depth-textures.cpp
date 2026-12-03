@@ -3,12 +3,33 @@
 #include "slang-ir-wgsl-infer-depth-textures.h"
 
 #include "slang/ir/slang-ir-insts.h"
+#include "slang/slang-rich-diagnostics.h"
 #include "slang/ir/slang-ir-util.h"
 #include "slang/ir/slang-ir.h"
 #include "core/slang-string.h"
 
 namespace Slang
 {
+// Overview. The seeds are the texture arguments of calls to comparison-sampling intrinsics.
+// "Flows" is the transitive closure, in both directions, of: a call argument and the callee's
+// parameter (and the callee's parameter and every call site's argument); a value stored into a
+// variable and that variable; a variable and its loads; and an element (pointer) and the array
+// it is taken from. Every value in that closure is retyped to the shadow flavor of its type, on
+// the assumption that WGSL would otherwise see one resource used as both `texture_2d` and
+// `texture_depth_2d`, which it cannot express: a texture that reaches a comparison sample must
+// be a depth texture everywhere it is used.
+//
+// Retyping a connected component also changes its non-comparison uses (and a callee parameter
+// shared with a color texture at another call site changes with it). Those uses are repaired by
+// `adaptNonComparisonUses`, which rewrites the WGSL text of the few intrinsics that have a depth
+// form; operations with none (`textureSampleBias`, `textureSampleGrad`) are diagnosed (55219).
+//
+// The intrinsics are recognised, and adapted, by the spelling of their `__intrinsic_asm` text in
+// `hlsl.meta.slang` (the prefix of the builtin name, the `$3` level slot and the `$z` suffix).
+// Editing those strings without updating this file silently disables the pass or produces
+// invalid WGSL, so keep the two in sync. Only the sample forms listed in
+// `adaptIntrinsicForDepthTexture` are handled; any other asm text is left untouched.
+
 static bool isComparisonSampleFunc(IRFunc* func)
 {
     for (auto block : func->getBlocks())
@@ -48,6 +69,9 @@ struct DepthTextureInferenceContext
     IRModule* module;
     List<IRInst*> workList;
     HashSet<IRInst*> marked;
+    // The values whose type changed from a non-depth to a depth texture. A texture declared as a
+    // depth texture already has depth-texture intrinsics, so its uses are left alone.
+    List<IRInst*> retyped;
 
     void add(IRInst* inst)
     {
@@ -91,9 +115,9 @@ struct DepthTextureInferenceContext
         return type;
     }
 
-    // Marks every value the texture flows into: arguments become the callee's parameter, stores
-    // become the variable (and its loads).
-    void propagateForward(IRInst* inst)
+    // Forward step: marks every value the texture flows into. Arguments become the callee's
+    // parameter, stores become the variable (and its loads).
+    void propagateToConsumers(IRInst* inst)
     {
         for (auto use = inst->firstUse; use; use = use->nextUse)
         {
@@ -127,10 +151,13 @@ struct DepthTextureInferenceContext
         }
     }
 
-    // Follows a texture value back to where it is declared, marking every value it flows through.
-    void propagate(IRInst* inst)
+    // Marks everything `inst` is connected to: forward through its consumers (see
+    // `propagateToConsumers`) and backward to where it comes from (loads, elements, the values
+    // stored into a variable, the call-site arguments of a parameter). Each value is queued at
+    // most once, via `marked`, which is what makes the worklist terminate.
+    void propagateBothDirections(IRInst* inst)
     {
-        propagateForward(inst);
+        propagateToConsumers(inst);
         switch (inst->getOp())
         {
         case kIROp_Load:
@@ -178,7 +205,7 @@ struct DepthTextureInferenceContext
         }
     }
 
-    void process()
+    void process(DiagnosticSink* sink)
     {
         // Seed with the texture operand ($0, i.e. `this`) of every comparison-sample call.
         for (auto globalInst : module->getGlobalInsts())
@@ -195,7 +222,7 @@ struct DepthTextureInferenceContext
         }
 
         for (Index i = 0; i < workList.getCount(); i++)
-            propagate(workList[i]);
+            propagateBothDirections(workList[i]);
 
         IRBuilder builder(module);
         builder.setInsertInto(module);
@@ -207,6 +234,7 @@ struct DepthTextureInferenceContext
             if (newType == oldType)
                 continue;
             inst->setFullType(newType);
+            retyped.add(inst);
             if (inst->getOp() == kIROp_Param)
             {
                 if (auto func = as<IRFunc>(inst->getParent()->getParent()))
@@ -216,17 +244,81 @@ struct DepthTextureInferenceContext
         for (auto func : funcsToFix)
             fixUpFuncType(func);
 
-        adaptNonComparisonSampling(builder);
+        adaptNonComparisonUses(builder, sink);
     }
 
-    // A retyped texture may also be sampled without comparison (e.g. a PCSS blocker search on the
-    // shadow map). On a depth texture `textureSampleLevel` takes an integer level; `$z` already
-    // drops the `.x` that a scalar color texture needs.
-    void adaptNonComparisonSampling(IRBuilder& builder)
+    // Rewrite the WGSL builtin call in `text` (an `__intrinsic_asm` from hlsl.meta.slang) for a
+    // texture that has become a depth texture. Returns an empty string if the call needs no change,
+    // and sets `outUnsupported` if WGSL has no depth-texture form of it.
+    static String adaptIntrinsicForDepthTexture(
+        const String& text,
+        IRType* resultType,
+        bool& outUnsupported)
+    {
+        outUnsupported = false;
+        String call = text;
+        bool returnsDepth = false;
+        if (text.startsWith("textureSampleLevel("))
+        {
+            // The level of a depth sample is an integer.
+            Index levelPos = text.indexOf(UnownedStringSlice(", $3"));
+            if (levelPos < 0)
+                return String();
+            StringBuilder sb;
+            sb << text.subString(0, levelPos) << ", i32($3)"
+               << text.subString(levelPos + 4, text.getLength() - levelPos - 4);
+            call = sb.produceString();
+            returnsDepth = true;
+        }
+        else if (text.startsWith("textureSample(") || text.startsWith("textureLoad("))
+        {
+            returnsDepth = true;
+        }
+        else if (text.startsWith("textureGather($"))
+        {
+            // The color form takes the component first (`textureGather($3, $0, ...)`); the depth
+            // form has no component and gathers the depth.
+            Index comma = text.indexOf(',');
+            Index textureArg = text.indexOf(UnownedStringSlice("$0"));
+            if (comma < 0 || textureArg < 0 || textureArg < comma)
+                return String();
+            call = String("textureGather(") +
+                   String(text.getUnownedSlice().tail(comma + 1).trimStart());
+        }
+        else if (text.startsWith("textureSampleBias(") || text.startsWith("textureSampleGrad("))
+        {
+            outUnsupported = true;
+            return String();
+        }
+        else
+        {
+            return String();
+        }
+
+        if (!returnsDepth)
+            return call;
+        // A depth sample is a scalar f32. `$z` only reshapes a color texel, so drop it, and
+        // splat the depth for a caller that expects a vector, as a depth texture read through a
+        // color view would.
+        if (call.endsWith("$z"))
+            call = call.subString(0, call.getLength() - 2);
+        if (auto vectorType = as<IRVectorType>(resultType))
+        {
+            StringBuilder sb;
+            sb << "vec" << getIntVal(vectorType->getElementCount()) << "<f32>(" << call << ")";
+            return sb.produceString();
+        }
+        return call;
+    }
+
+    // A retyped texture may also be used without comparison (e.g. a PCSS blocker search samples
+    // the shadow map). Point each such call at a copy of its intrinsic rewritten for a depth
+    // texture, or report the operations WGSL does not support on one.
+    void adaptNonComparisonUses(IRBuilder& builder, DiagnosticSink* sink)
     {
         Dictionary<IRFunc*, IRFunc*> adapted;
         List<IRCall*> calls;
-        for (auto inst : workList)
+        for (auto inst : retyped)
         {
             for (auto use = inst->firstUse; use; use = use->nextUse)
             {
@@ -241,27 +333,24 @@ struct DepthTextureInferenceContext
             auto asmInst = callee ? getIntrinsicAsm(callee) : nullptr;
             if (!asmInst)
                 continue;
-            String text = asmInst->getAsm();
-            if (!text.startsWith("textureSampleLevel("))
-                continue;
             IRFunc* replacement = nullptr;
             if (!adapted.tryGetValue(callee, replacement))
             {
-                Index levelPos = text.indexOf(UnownedStringSlice(", $3"));
-                if (levelPos < 0)
+                bool unsupported = false;
+                String text = asmInst->getAsm();
+                String newText = adaptIntrinsicForDepthTexture(text, call->getDataType(), unsupported);
+                if (unsupported && sink)
+                {
+                    Index paren = text.indexOf('(');
+                    sink->diagnose(Diagnostics::WgslDepthTextureUnsupportedOperation{
+                        .operation = paren > 0 ? String(text.subString(0, paren)) : text,
+                        .location = call->sourceLoc});
+                }
+                if (newText.getLength() == 0)
+                {
+                    adapted[callee] = nullptr;
                     continue;
-                StringBuilder sampleBuilder;
-                sampleBuilder << text.subString(0, levelPos) << ", i32($3)"
-                              << text.subString(levelPos + 4, text.getLength() - levelPos - 4);
-                String sample = sampleBuilder.produceString();
-                // A depth sample is a scalar f32; a color texture of vector texels expects a vector.
-                if (sample.endsWith("$z"))
-                    sample = sample.subString(0, sample.getLength() - 2);
-                StringBuilder sb;
-                if (auto vectorType = as<IRVectorType>(call->getDataType()))
-                    sb << "vec" << getIntVal(vectorType->getElementCount()) << "<f32>(" << sample << ")";
-                else
-                    sb << sample;
+                }
                 builder.setInsertBefore(callee);
                 replacement = builder.createFunc();
                 replacement->setFullType(callee->getFullType());
@@ -269,20 +358,21 @@ struct DepthTextureInferenceContext
                 builder.emitBlock();
                 for (auto param : callee->getParams())
                     builder.emitParam(param->getFullType());
-                IRInst* asmText = builder.getStringValue(sb.produceString().getUnownedSlice());
+                IRInst* asmText = builder.getStringValue(newText.getUnownedSlice());
                 builder.emitIntrinsicInst(nullptr, kIROp_GenericAsm, 1, &asmText);
                 adapted[callee] = replacement;
             }
-            call->setOperand(0, replacement);
+            if (replacement)
+                call->setOperand(0, replacement);
         }
     }
 };
 
-void inferWGSLDepthTextures(IRModule* module)
+void inferWGSLDepthTextures(IRModule* module, DiagnosticSink* sink)
 {
     DepthTextureInferenceContext context;
     context.module = module;
-    context.process();
+    context.process(sink);
 }
 
 } // namespace Slang

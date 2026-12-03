@@ -9,6 +9,26 @@
 
 namespace Slang
 {
+// Overview. HLSL `RWTexture*` globals become WGSL `texture_storage_*` types, whose access mode
+// (`read`, `write`, `read_write`) must be spelled out, and `read_write` is only legal for a few
+// formats. This pass finds each `read_write` storage-texture global, follows its flow through
+// function parameters, local variables and stores (`collectFlow`), and:
+//   * if the flow is only written, retypes it to write-only;
+//   * if it is only read, marks it with a read-only memory qualifier, which the WGSL emitter
+//     turns into `read` access (see `WGSLSourceEmitter::noteReadOnlyStorageTexture`);
+//   * otherwise (both read and written, or a use that cannot be analyzed, or a function
+//     parameter that also receives a texture from outside the flow) leaves it `read_write`.
+//     Leaving it is the conservative direction: the emitter then diagnoses a format that does not
+//     support `read_write` instead of this pass guessing wrong.
+// Roots whose flows meet (two textures passed to one parameter) are classified together.
+//
+// Reads and writes are recognised from `ImageLoad`/`ImageStore` and from the WGSL spelling of the
+// texture-member intrinsics' `__intrinsic_asm` text in `hlsl.meta.slang` (`textureLoad`,
+// `textureStore`, and the `GetDimensions` queries, including the `$q{var dim = ...` block they
+// are wrapped in). An intrinsic whose text is not recognised makes the flow unanalyzable, which
+// is safe; but a change that makes a read or write look like a query would misclassify the
+// texture, so keep those spellings in sync with this file.
+
 static bool isReadWriteStorageTextureType(IRType* type)
 {
     auto texture = as<IRTextureTypeBase>(type);
@@ -31,7 +51,9 @@ struct StorageTextureAccessContext
     IRModule* module;
 
     // Forward-walks every use of a storage texture value, collecting every value in the flow and
-    // whether any use reads or writes it. Returns false if some use cannot be analyzed.
+    // whether any use reads or writes it. Returns false if some use cannot be analyzed; in that
+    // case `outFlow`, `outReads` and `outWrites` are only partially filled and the caller must
+    // treat the texture as `read_write`.
     bool collectFlow(IRInst* root, List<IRInst*>& outFlow, bool& outReads, bool& outWrites)
     {
         outReads = outWrites = false;
@@ -150,6 +172,34 @@ struct StorageTextureAccessContext
         return builder.getType(texture->getOp(), (UInt)operands.getCount(), operands.getArrayView().getBuffer());
     }
 
+    // Whether every call of the function that owns `param` passes a value from `group` for it.
+    // Otherwise retyping the parameter would make it disagree with an argument outside the group.
+    static bool areAllArgumentsInGroup(IRParam* param, const HashSet<IRInst*>& group)
+    {
+        auto func = as<IRFunc>(param->getParent() ? param->getParent()->getParent() : nullptr);
+        if (!func)
+            return false;
+        UInt paramIndex = 0;
+        for (auto p : func->getParams())
+        {
+            if (p == param)
+                break;
+            paramIndex++;
+        }
+        for (auto use = func->firstUse; use; use = use->nextUse)
+        {
+            auto user = use->getUser();
+            if (as<IRDecoration>(user))
+                continue;
+            auto call = as<IRCall>(user);
+            if (!call || call->getCalleeUse() != use || paramIndex >= call->getArgCount())
+                return false;
+            if (!group.contains(call->getArg(paramIndex)))
+                return false;
+        }
+        return true;
+    }
+
     void process()
     {
         List<IRGlobalParam*> roots;
@@ -160,27 +210,92 @@ struct StorageTextureAccessContext
                 roots.add(param);
         }
 
+        // Collect each root's flow. Roots whose flows meet (two textures passed to the same
+        // function parameter) must get the same access, so they are merged into one group and
+        // classified together.
+        struct Flow
+        {
+            List<IRInst*> insts;
+            bool analyzable = false;
+            bool reads = false;
+            bool writes = false;
+        };
+        List<Flow> flows;
+        List<Index> groupOf;
+        Dictionary<IRInst*, Index> flowOfInst;
+        auto findGroup = [&](Index i)
+        {
+            while (groupOf[i] != i)
+                i = groupOf[i] = groupOf[groupOf[i]];
+            return i;
+        };
+        for (auto root : roots)
+        {
+            Flow flow;
+            flow.analyzable = collectFlow(root, flow.insts, flow.reads, flow.writes);
+            const Index index = flows.getCount();
+            groupOf.add(index);
+            for (auto inst : flow.insts)
+            {
+                if (auto other = flowOfInst.tryGetValue(inst))
+                    groupOf[findGroup(index)] = findGroup(*other);
+                else
+                    flowOfInst.add(inst, index);
+            }
+            flows.add(_Move(flow));
+        }
+
+        // Merge each group into the flow of its representative root, in root order so the
+        // output does not depend on hashing.
+        List<Flow> groups;
+        groups.setCount(flows.getCount());
+        for (Index i = 0; i < flows.getCount(); i++)
+            groups[i].analyzable = true;
+        for (Index i = 0; i < flows.getCount(); i++)
+        {
+            auto& group = groups[findGroup(i)];
+            group.analyzable = group.analyzable && flows[i].analyzable;
+            group.reads = group.reads || flows[i].reads;
+            group.writes = group.writes || flows[i].writes;
+            for (auto inst : flows[i].insts)
+                group.insts.add(inst);
+        }
+
         IRBuilder builder(module);
         builder.setInsertInto(module);
         HashSet<IRFunc*> funcsToFix;
-        for (auto root : roots)
+        for (auto& group : groups)
         {
-            List<IRInst*> flow;
-            bool reads, writes;
-            if (!collectFlow(root, flow, reads, writes) || (reads && writes))
+            if (group.insts.getCount() == 0 || !group.analyzable || (group.reads && group.writes))
                 continue;
-            if (!writes)
+            HashSet<IRInst*> members;
+            List<IRInst*> orderedMembers;
+            for (auto inst : group.insts)
+            {
+                if (members.add(inst))
+                    orderedMembers.add(inst);
+            }
+            bool closed = true;
+            for (auto inst : group.insts)
+            {
+                if (auto param = as<IRParam>(inst))
+                    closed = closed && areAllArgumentsInGroup(param, members);
+            }
+            if (!closed)
+                continue;
+
+            if (!group.writes)
             {
                 // Read-only: Slang has no read-only storage texture type (read access means a
                 // sampled texture), so mark the declarations for the emitter to write `read`.
-                for (auto inst : flow)
+                for (auto inst : orderedMembers)
                 {
                     if (as<IRGlobalParam>(inst) || inst->getOp() == kIROp_Param)
                         builder.addMemoryQualifierSetDecoration(inst, MemoryQualifierSetModifier::Flags::kReadOnly);
                 }
                 continue;
             }
-            for (auto inst : flow)
+            for (auto inst : orderedMembers)
             {
                 inst->setFullType(getWriteOnlyType(builder, inst->getFullType()));
                 if (inst->getOp() == kIROp_Param)

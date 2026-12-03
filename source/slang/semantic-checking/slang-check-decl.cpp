@@ -3931,7 +3931,9 @@ static bool _initExprIsRuntimeValue(ASTBuilder* astBuilder, Expr* expr)
 
 void SemanticsDeclBodyVisitor::checkVarDeclCommon(VarDeclBase* varDecl)
 {
-    // DXC and FXC accept and ignore an initializer on a groupshared variable.
+    // DXC and FXC accept and ignore an initializer on a groupshared variable. The initializer is
+    // dropped here so that no later phase (constant folding, IR lowering) ever sees it; the
+    // warning is the only trace of it.
     if (getSourceLanguage() == SourceLanguage::HLSL && varDecl->initExpr &&
         varDecl->findModifier<HLSLGroupSharedModifier>())
     {
@@ -3999,6 +4001,8 @@ void SemanticsDeclBodyVisitor::checkVarDeclCommon(VarDeclBase* varDecl)
                 // HLSL (DXC/FXC) accepts a `static const` global initialized from a runtime value,
                 // e.g. `static const uint x = asuint(someUniform.x);`, and evaluates it per
                 // invocation. Treat it as a plain `static` global, which is initialized at runtime.
+                // The variable loses `const`, so a later write to it is accepted (as in DXC), and
+                // no warning is emitted because DXC does not warn here either.
                 if (getSourceLanguage() == SourceLanguage::HLSL)
                 {
                     if (auto constModifier = varDecl->findModifier<ConstModifier>())

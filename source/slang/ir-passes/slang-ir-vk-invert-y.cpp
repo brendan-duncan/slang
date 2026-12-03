@@ -119,8 +119,9 @@ void rcpWOfPositionInput(IRModule* module)
 }
 
 // WGSL variant: the fragment position is an entry-point parameter decorated as the `position`
-// builtin (WGSL legalization has already run). Its w is 1/w_clip, as on Vulkan; D3D (and the HLSL
-// that Unity writes) expects w_clip.
+// builtin (WGSL legalization has already run). Its w is 1/w_clip, as on Vulkan; D3D (and HLSL
+// source) expects w_clip. This reuses the Vulkan option `-fvk-use-dx-position-w` (see its use in
+// `slang-emit.cpp`) to request the D3D convention on WGSL as well.
 void rcpWOfPositionInputWGSL(IRModule* module)
 {
     for (auto globalInst : module->getGlobalInsts())

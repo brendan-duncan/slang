@@ -5,9 +5,38 @@
 #include "slang/ir/slang-ir-insts.h"
 #include "slang/ir/slang-ir-util.h"
 #include "slang/ir/slang-ir.h"
+#include "slang/slang-rich-diagnostics.h"
 
 namespace Slang
 {
+// Overview. WGSL atomics apply only to `atomic<i32>`/`atomic<u32>` storage, so a memory object
+// cannot be accessed both atomically and as a plain value. This pass finds every atomic op,
+// walks its pointer back to the global it addresses (`findRoot`: only `GetElementPtr`,
+// `FieldAddress` and `RWStructuredBufferGetElementPtr` chains ending at a global variable or
+// global parameter), retypes that whole root to atomic storage (`makeAtomicStorageType`), and
+// rewrites every other use of the root (`fixUses`) so it still type-checks.
+//
+// Consequences of promoting whole roots:
+//  * Every 32-bit integer in the root is made atomic if any one of them is used atomically, so
+//    plain loads and stores of those integers become `atomicLoad`/`atomicStore`. A struct is
+//    copied to an `_atomic` variant whose integer fields (including integer arrays and nested
+//    structs) are atomic; loads and stores of a whole such struct or small constant-size array
+//    become per-field and per-element atomic accesses, so they are no longer a single atomic
+//    operation.
+//  * Only 32-bit integers are atomic leaves; 64-bit integers are never retyped (WGSL has no
+//    64-bit atomics here).
+//  * A `RWByteAddressBuffer` becomes a structured buffer of `atomic<u32>`. Load/Store of 32-bit
+//    scalars and vectors of up to four words are split into per-word atomic accesses at byte
+//    offset / 4, which assumes 4-byte-aligned offsets. If any other access shape is present
+//    (`Load<T>` of a larger or aggregate type, ...), the buffer is left unconverted
+//    (`canRetypeByteAddressBuffer`).
+//
+// Not supported, and not diagnosed: an atomic whose pointer reaches the global through a
+// function parameter or any other pointer-valued instruction makes `findRoot` return null, so
+// the op is skipped and the generated WGSL applies `atomic*` to non-atomic memory, which
+// downstream WGSL validation rejects. Uses of a retyped root that are not listed in `fixUses`
+// are likewise left unchanged.
+
 static bool isAtomicOp(IROp op)
 {
     switch (op)
@@ -44,6 +73,8 @@ static bool isAddressInst(IRInst* inst)
     }
 }
 
+// Whether `type` can be stored as a WGSL atomic: the 32-bit integers, which are the only types
+// WGSL allows inside `atomic<T>`.
 static bool isAtomicLeafType(IRType* type)
 {
     switch (type->getOp())
@@ -56,14 +87,65 @@ static bool isAtomicLeafType(IRType* type)
     }
 }
 
+// A byte-address buffer access that can be rewritten as one atomic access per 32-bit word.
+static bool isWordAccessType(IRType* type)
+{
+    if (auto vectorType = as<IRVectorType>(type))
+    {
+        auto count = as<IRIntLit>(vectorType->getElementCount());
+        if (!count || count->getValue() > 4)
+            return false;
+        type = vectorType->getElementType();
+    }
+    switch (type->getOp())
+    {
+    case kIROp_IntType:
+    case kIROp_UIntType:
+    case kIROp_FloatType:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// `ByteAddressBufferStore` is (buffer, offset, alignment, value).
+static IRInst* getByteAddressStoreValue(IRInst* store)
+{
+    return store->getOperand(store->getOperandCount() - 1);
+}
+
+// Whole-array copies of atomic arrays are unrolled element by element, so only small constant-size
+// arrays are handled.
+static const IRIntegerValue kMaxUnrolledAtomicArrayLength = 64;
+
+static IRIntegerValue getUnrollableArrayLength(IRType* type)
+{
+    auto arrayType = as<IRArrayType>(type);
+    if (!arrayType)
+        return -1;
+    auto count = as<IRIntLit>(arrayType->getElementCount());
+    if (!count || count->getValue() > kMaxUnrolledAtomicArrayLength)
+        return -1;
+    return count->getValue();
+}
+
 struct WGSLAtomicsContext
 {
     IRModule* module;
+    DiagnosticSink* sink;
     IRBuilder builder;
 
-    explicit WGSLAtomicsContext(IRModule* inModule)
-        : module(inModule), builder(inModule)
+    WGSLAtomicsContext(IRModule* inModule, DiagnosticSink* inSink)
+        : module(inModule), sink(inSink), builder(inModule)
     {
+    }
+
+    // The type an atomic operation reads or writes: its result, or for a store the stored value.
+    static IRType* getAtomicValueType(IRInst* atomicOp)
+    {
+        if (atomicOp->getOp() == kIROp_AtomicStore && atomicOp->getOperandCount() > 1)
+            return atomicOp->getOperand(1)->getDataType();
+        return atomicOp->getDataType();
     }
 
     IRType* getAtomicType(IRType* elementType)
@@ -75,8 +157,9 @@ struct WGSLAtomicsContext
     Dictionary<IRInst*, IRStructType*> atomicStructs;
     HashSet<IRInst*> atomicStructSet;
 
-    // `uint` -> `atomic<uint>`, `uint[N]` -> `atomic<uint>[N]` (recursively), and a struct with
-    // integer fields -> a copy whose integer fields are atomic. Null if nothing can be atomic.
+    // `uint` -> `atomic<uint>`, `uint[N]` -> `atomic<uint>[N]`, and a struct -> a copy whose
+    // integer fields (including integer arrays and nested structs) are atomic. Applied
+    // recursively. Null if nothing can be atomic.
     IRType* makeAtomicStorageType(IRType* type)
     {
         if (as<IRAtomicType>(type) || atomicStructSet.contains(type))
@@ -98,11 +181,16 @@ struct WGSLAtomicsContext
         {
             if (auto existing = atomicStructs.tryGetValue(structType))
                 return *existing;
+            List<IRType*> fieldTypes;
             bool hasAtomicField = false;
             for (auto field : structType->getFields())
             {
-                if (isAtomicLeafType(field->getFieldType()))
+                IRType* fieldType = makeAtomicStorageType(field->getFieldType());
+                if (fieldType)
                     hasAtomicField = true;
+                else
+                    fieldType = field->getFieldType();
+                fieldTypes.add(fieldType);
             }
             if (!hasAtomicField)
                 return nullptr;
@@ -114,13 +202,9 @@ struct WGSLAtomicsContext
                 structBuilder.addNameHintDecoration(
                     newStruct,
                     (String(nameHint->getName()) + "_atomic").getUnownedSlice());
+            Index fieldIndex = 0;
             for (auto field : structType->getFields())
-            {
-                IRType* fieldType = field->getFieldType();
-                if (isAtomicLeafType(fieldType))
-                    fieldType = structBuilder.getType(kIROp_AtomicType, fieldType);
-                structBuilder.createStructField(newStruct, field->getKey(), fieldType);
-            }
+                structBuilder.createStructField(newStruct, field->getKey(), fieldTypes[fieldIndex++]);
             atomicStructs[structType] = newStruct;
             atomicStructSet.add(newStruct);
             return newStruct;
@@ -136,16 +220,31 @@ struct WGSLAtomicsContext
 
     bool isAtomicStorage(IRType* type)
     {
-        return type && (as<IRAtomicType>(type) || atomicStructSet.contains(type));
+        if (!type)
+            return false;
+        if (auto arrayType = as<IRArrayTypeBase>(type))
+            return isAtomicStorage(arrayType->getElementType());
+        return as<IRAtomicType>(type) || atomicStructSet.contains(type);
     }
 
     // Loads a value of `valueType` from atomic storage: atomicLoad for atomic leaves, per field for
-    // atomic structs (WGSL cannot load a struct with atomic members as a whole).
+    // atomic structs and per element for atomic arrays (WGSL cannot load a composite with atomic
+    // members as a whole). Consequently a struct or array load is a sequence of independent
+    // atomic loads, not one atomic operation. `emitStoreToStorage` is the matching store.
     IRInst* emitLoadFromStorage(IRType* valueType, IRInst* ptr)
     {
         auto pointee = getPointee(ptr);
         if (as<IRAtomicType>(pointee))
             return emitAtomicLoad(valueType, ptr);
+        auto length = getUnrollableArrayLength(valueType);
+        if (length >= 0 && isAtomicStorage(pointee))
+        {
+            auto elementType = as<IRArrayType>(valueType)->getElementType();
+            List<IRInst*> elements;
+            for (IRIntegerValue i = 0; i < length; i++)
+                elements.add(emitLoadFromStorage(elementType, builder.emitElementAddress(ptr, i)));
+            return builder.emitMakeArray(valueType, elements.getCount(), elements.getBuffer());
+        }
         auto valueStruct = as<IRStructType>(valueType);
         if (valueStruct && atomicStructSet.contains(pointee))
         {
@@ -166,6 +265,15 @@ struct WGSLAtomicsContext
         if (as<IRAtomicType>(pointee))
         {
             builder.emitAtomicStore(ptr, value, relaxedOrder());
+            return;
+        }
+        auto length = getUnrollableArrayLength(value->getDataType());
+        if (length >= 0 && isAtomicStorage(pointee))
+        {
+            for (IRIntegerValue i = 0; i < length; i++)
+                emitStoreToStorage(
+                    builder.emitElementAddress(ptr, i),
+                    builder.emitElementExtract(value, i));
             return;
         }
         auto valueStruct = as<IRStructType>(value->getDataType());
@@ -226,6 +334,72 @@ struct WGSLAtomicsContext
     {
         IRInst* args[] = {ptr, relaxedOrder()};
         return builder.emitIntrinsicInst(valueType, kIROp_AtomicLoad, 2, args);
+    }
+
+    // Pointer to the 32-bit word `component` words past byte offset `byteOffset` of a byte-address
+    // buffer that was retyped to `atomic<u32>` elements.
+    IRInst* emitWordPtr(IRInst* buffer, IRInst* byteOffset, IRIntegerValue component)
+    {
+        auto offsetType = byteOffset->getDataType();
+        IRInst* index = builder.emitDiv(offsetType, byteOffset, builder.getIntValue(offsetType, 4));
+        if (component)
+            index = builder.emitAdd(offsetType, index, builder.getIntValue(offsetType, component));
+        return builder.emitRWStructuredBufferGetElementPtr(buffer, index);
+    }
+
+    IRInst* emitWordLoad(IRInst* buffer, IRType* valueType, IRInst* byteOffset)
+    {
+        auto vectorType = as<IRVectorType>(valueType);
+        auto scalarType = vectorType ? vectorType->getElementType() : valueType;
+        auto count = vectorType ? getIntVal(vectorType->getElementCount()) : 1;
+        List<IRInst*> components;
+        for (IRIntegerValue i = 0; i < count; i++)
+        {
+            IRInst* word = emitAtomicLoad(builder.getUIntType(), emitWordPtr(buffer, byteOffset, i));
+            if (scalarType->getOp() != kIROp_UIntType)
+                word = builder.emitBitCast(scalarType, word);
+            components.add(word);
+        }
+        return vectorType ? builder.emitMakeVector(valueType, components) : components[0];
+    }
+
+    void emitWordStore(IRInst* buffer, IRInst* byteOffset, IRInst* value)
+    {
+        auto vectorType = as<IRVectorType>(value->getDataType());
+        auto count = vectorType ? getIntVal(vectorType->getElementCount()) : 1;
+        for (IRIntegerValue i = 0; i < count; i++)
+        {
+            IRInst* word = vectorType ? builder.emitElementExtract(value, i) : value;
+            if (word->getDataType()->getOp() != kIROp_UIntType)
+                word = builder.emitBitCast(builder.getUIntType(), word);
+            builder.emitAtomicStore(emitWordPtr(buffer, byteOffset, i), word, relaxedOrder());
+        }
+    }
+
+    // A byte-address buffer can only be retyped to `atomic<u32>` elements if every load and store
+    // on it is a 32-bit scalar or vector that can be split into per-word atomic accesses.
+    static bool canRetypeByteAddressBuffer(IRInst* buffer)
+    {
+        for (auto use = buffer->firstUse; use; use = use->nextUse)
+        {
+            auto user = use->getUser();
+            if (use != user->getOperands())
+                continue;
+            switch (user->getOp())
+            {
+            case kIROp_ByteAddressBufferLoad:
+                if (!isWordAccessType(user->getDataType()))
+                    return false;
+                break;
+            case kIROp_ByteAddressBufferStore:
+                if (!isWordAccessType(getByteAddressStoreValue(user)->getDataType()))
+                    return false;
+                break;
+            default:
+                break;
+            }
+        }
+        return true;
     }
 
     // Rewrites the users of `addr`, whose pointee became atomic storage, so they stay valid.
@@ -295,34 +469,18 @@ struct WGSLAtomicsContext
                 }
                 break;
             case kIROp_ByteAddressBufferLoad:
-                if (use == user->getOperands() && isAtomicLeafType(user->getDataType()))
+                if (use == user->getOperands() && isWordAccessType(user->getDataType()))
                 {
-                    auto index = builder.emitDiv(
-                        user->getOperand(1)->getDataType(),
-                        user->getOperand(1),
-                        builder.getIntValue(user->getOperand(1)->getDataType(), 4));
-                    auto elementPtr = builder.emitRWStructuredBufferGetElementPtr(addr, index);
-                    auto value = emitAtomicLoad(builder.getUIntType(), elementPtr);
-                    if (user->getDataType() != value->getDataType())
-                        value = builder.emitBitCast(user->getDataType(), value);
+                    auto value = emitWordLoad(addr, user->getDataType(), user->getOperand(1));
                     user->replaceUsesWith(value);
                     user->removeAndDeallocate();
                 }
                 break;
             case kIROp_ByteAddressBufferStore:
-                if (use == user->getOperands())
+                if (use == user->getOperands() &&
+                    isWordAccessType(getByteAddressStoreValue(user)->getDataType()))
                 {
-                    auto stored = user->getOperand(2);
-                    if (!isAtomicLeafType(stored->getDataType()))
-                        break;
-                    if (stored->getDataType()->getOp() != kIROp_UIntType)
-                        stored = builder.emitBitCast(builder.getUIntType(), stored);
-                    auto index = builder.emitDiv(
-                        user->getOperand(1)->getDataType(),
-                        user->getOperand(1),
-                        builder.getIntValue(user->getOperand(1)->getDataType(), 4));
-                    auto elementPtr = builder.emitRWStructuredBufferGetElementPtr(addr, index);
-                    builder.emitAtomicStore(elementPtr, stored, relaxedOrder());
+                    emitWordStore(addr, user->getOperand(1), getByteAddressStoreValue(user));
                     user->removeAndDeallocate();
                 }
                 break;
@@ -358,6 +516,8 @@ struct WGSLAtomicsContext
         }
         else
         {
+            if (as<IRByteAddressBufferTypeBase>(rootType) && !canRetypeByteAddressBuffer(root))
+                return;
             builder.setInsertBefore(root);
             auto atomicBufferType = makeAtomicBufferType(rootType);
             if (!atomicBufferType)
@@ -379,6 +539,15 @@ struct WGSLAtomicsContext
             workList.removeLast();
             if (isAtomicOp(inst->getOp()) && inst->getOperandCount() > 0)
             {
+                auto valueType = getAtomicValueType(inst);
+                if (valueType && !isAtomicLeafType(valueType))
+                {
+                    if (sink)
+                        sink->diagnose(Diagnostics::WgslAtomicUnsupportedType{
+                            .type = valueType,
+                            .location = inst->sourceLoc});
+                    continue;
+                }
                 if (auto root = findRoot(inst->getOperand(0)))
                 {
                     if (roots.add(root))
@@ -393,9 +562,9 @@ struct WGSLAtomicsContext
     }
 };
 
-void legalizeWGSLAtomics(IRModule* module)
+void legalizeWGSLAtomics(IRModule* module, DiagnosticSink* sink)
 {
-    WGSLAtomicsContext context(module);
+    WGSLAtomicsContext context(module, sink);
     context.process();
 }
 } // namespace Slang

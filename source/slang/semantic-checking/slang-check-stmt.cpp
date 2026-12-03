@@ -448,7 +448,10 @@ void SemanticsStmtVisitor::visitSwitchStmt(SwitchStmt* stmt)
 
     stmt->condition = CheckExpr(stmt->condition);
 
-    // HLSL (DXC/FXC) accepts a floating-point `switch` selector and converts it to `int`.
+    // HLSL (DXC/FXC) accepts a floating-point `switch` selector and converts it to `int` by the
+    // usual float-to-int conversion (truncation toward zero), since case labels are integer
+    // constants. This happens before the non-integer check below so that the converted selector
+    // passes it.
     if (getSourceLanguage() == SourceLanguage::HLSL)
     {
         auto basicType = as<BasicExpressionType>(stmt->condition->type.type);

@@ -1390,6 +1390,10 @@ void __wgsl_check_texture_type()
 // texture_depth_* textures. A non-depth texture used for comparison sampling is retyped to its
 // depth flavor by the inferWGSLDepthTextures IR pass, as HLSL allows comparison sampling of
 // ordinary textures.
+//
+// This function has no body: it is retained only as a marker that compare-sampling members call,
+// so the `[require(wgsl)]` capability requirement and the generic `isShadow` parameter remain
+// at every call site. It guarantees nothing at run time.
 [require(wgsl)]
 __generic<let isShadow:int>
 void __wgsl_check_compare_texture()
@@ -2790,7 +2794,14 @@ vector<T.Element,4> __spirvImageGatherOffset(
     vector<int, Shape.planeDimensions> offset);
 
 // WGSL has no LOD query: compute the level from the screen-space derivatives of the texel coordinate
-// (the D3D/Vulkan formula without anisotropy; matches the DXC->Tint lowering of OpImageQueryLod).
+// (the D3D/Vulkan formula without anisotropy: lod = 0.5 * log2(max(|dx|^2, |dy|^2))).
+//
+// The `__wgslTextureLodSize*` helpers return the base-level size as a float3 padded with 1.0 in the
+// unused components, so the coordinate (reshaped to three components) can always be scaled by it.
+// For cube textures the "size" is the face size applied to the unnormalized 3D direction, which
+// only approximates the derivative of the face coordinate that D3D uses. The `1e-20` floor keeps
+// `log2` finite when both derivatives vanish, and the optional clamp to `numLevels - 1` implements
+// the clamped form (`CalculateLevelOfDetail` vs. the unclamped `...Unclamped`).
 __generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let format:int>
 [__readNone]
 float3 __wgslTextureLodSize1D(_Texture<T,Shape,isArray,isMS,sampleCount,access,isShadow,0,format> t)
@@ -6075,8 +6086,7 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
                 || Shape.flavor == $(SLANG_TEXTURE_3D)
                 , "WGSL does not support textureStore for Cube textures.");
 
-            // WGSL requires the value type to be always `vec4`. The float branches precede the half
-            // ones: with -min-precision-as-32bit, half has already become float when these are folded.
+            // WGSL requires the value type to be always `vec4`
             if (isArray == 1)
             {
                 if (T is int32_t   || T is int16_t  || T is int8_t)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<i32>($V2)";
@@ -6085,12 +6095,12 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
                 if (T is uint32_t  || T is uint16_t || T is uint8_t) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 0, 0, 1))";
                 if (T is uint32_t2 || T is uint16_t2 || T is uint8_t2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 0, 1))";
                 if (T is uint32_t3 || T is uint16_t3 || T is uint8_t3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 1))";
-                if (T is float)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 0, 1))";
-                if (T is float2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 1))";
-                if (T is float3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 1))";
                 if (T is half)   __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 0, 1))";
                 if (T is half2)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 1))";
                 if (T is half3)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 1))";
+                if (T is float)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 0, 1))";
+                if (T is float2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 1))";
+                if (T is float3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 1))";
                 __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), $2)";
             }
             if (T is int32_t   || T is int16_t  || T is int8_t)  __intrinsic_asm "textureStore($0, $1, vec4<i32>($2, 0, 0, 1))";
@@ -6099,12 +6109,12 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
             if (T is uint32_t  || T is uint16_t || T is uint8_t) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 0, 0, 1))";
             if (T is uint32_t2 || T is uint16_t2 || T is uint8_t2) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 0, 1))";
             if (T is uint32_t3 || T is uint16_t3 || T is uint8_t3) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 1))";
-            if (T is float)  __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 0, 1))";
-            if (T is float2) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 1))";
-            if (T is float3) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 1))";
             if (T is half)   __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 0, 1))";
             if (T is half2)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 1))";
             if (T is half3)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 1))";
+            if (T is float)  __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 0, 1))";
+            if (T is float2) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 1))";
+            if (T is float3) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 1))";
             __intrinsic_asm "textureStore($0, $1, $2)";
         }
     }
@@ -8989,7 +8999,7 @@ vector<float, N> asfloat(vector< int, N> x)
     case spirv: return spirv_asm {
         OpBitcast $$vector<float, N> result $x
     };
-    case wgsl: __intrinsic_asm "bitcast<$TR>($0)";
+    case wgsl: return bit_cast<vector<float, N>>(x);
     case llvm: __intrinsic_asm "%result = bitcast $0 to $TR";
     default:
         VECTOR_MAP_UNARY(float, N, asfloat, x);
@@ -9009,7 +9019,7 @@ vector<float,N> asfloat(vector<uint,N> x)
     case spirv: return spirv_asm {
         OpBitcast $$vector<float,N> result $x
     };
-    case wgsl: __intrinsic_asm "bitcast<$TR>($0)";
+    case wgsl: return bit_cast<vector<float, N>>(x);
     case llvm: __intrinsic_asm "%result = bitcast $0 to $TR";
     default:
         VECTOR_MAP_UNARY(float, N, asfloat, x);
@@ -16058,7 +16068,10 @@ matrix<T, N, M> rsqrt(matrix<T, N, M> x)
 }
 
 // HLSL promotes a bool/integer argument of saturate to float (DXC accepts `saturate(a > b)`).
-// Generic over __BuiltinLogicalType so these never match a floating-point T (derivative lookup).
+// `__BuiltinLogicalType` covers `bool` and the integer types and excludes floating-point types, so
+// these overloads never match a floating-point argument and the floating-point overloads (and
+// derivative lookup on them) are unaffected. They are visible to all targets and source languages,
+// so Slang code may also call `saturate(int)`.
 __generic<B : __BuiltinLogicalType>
 [__readNone]
 [ForceInline]
@@ -16073,6 +16086,7 @@ __generic<B : __BuiltinLogicalType, let N : int>
 vector<float,N> saturate(vector<B,N> x)
 {
     vector<float,N> r;
+    // Unrolled so each component is assigned through a constant index.
     [ForceUnroll]
     for (int i = 0; i < N; i++)
         r[i] = __castIntToFloat<float>(x[i]);
