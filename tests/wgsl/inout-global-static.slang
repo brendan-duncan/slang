@@ -30,19 +30,17 @@ void setV(out uint4 v)
 void computeMain(uint3 tid : SV_DispatchThreadID)
 {
     // Each `inout` global-static arg is bridged through a `function`-space temp
-    // (`&(_S...)`, never `&(thenBranchesV_0)` directly), and the same temp is written
-    // back into the global after the call to preserve the `inout` update.
+    // (`&(_S...)`, never `&(thenBranchesV_0)` directly). These globals are never read
+    // after the call, so the write-back into them is a dead store and is removed.
     // CHECK: incV{{.*}}(&([[T0:_S[0-9]+]]))
-    // CHECK: thenBranchesV{{.*}} = [[T0]]
     // CHECK: incV{{.*}}(&([[T1:_S[0-9]+]]))
-    // CHECK: elseBranchesV{{.*}} = [[T1]]
     output[tid.x + 8U] =
         (uint4(tid.x) >= uint4(2U) ? 6767U * incV(thenBranchesV) : 1111U * incV(elseBranchesV)).x;
 
-    // The `out` global-static arg is likewise bridged, and the writeback is the load-bearing
-    // half that stores the temp back into the module-scope global.
+    // The `out` global-static arg is likewise bridged, and the value written through the
+    // temp is forwarded to the later read of `outV`.
     // CHECK: setV{{.*}}(&([[T2:_S[0-9]+]]))
-    // CHECK: outV{{.*}} = [[T2]]
+    // CHECK: output{{.*}} = {{.*}}[[T2]]
     setV(outV);
     output[tid.x] = outV.x;
 }

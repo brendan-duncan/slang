@@ -17,6 +17,6 @@ WTexture2D<float4> writeOnlyTexture;
 [numthreads(1, 1, 1)]
 void computeMain(uint3 threadId : SV_DispatchThreadID)
 {
-    rwTexture[threadId.xy] = 1.0;
+    rwTexture[threadId.xy] = rwTexture[threadId.xy] + 1.0;
     writeOnlyTexture.Store(int2(threadId.xy), float4(1, 0, 0, 1));
 }

@@ -13,5 +13,6 @@ RWTexture2D<float4> textureOut;
 [numthreads(1, 1, 1)]
 void computeMain(uint3 threadId : SV_DispatchThreadID)
 {
-    textureOut[threadId.xy] = float4(1, 0, 0, 1);
+    // Read and written, so the access stays read_write (a write-only use is inferred as write).
+    textureOut[threadId.xy] = textureOut[threadId.xy] + float4(1, 0, 0, 1);
 }
