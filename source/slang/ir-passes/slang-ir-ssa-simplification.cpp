@@ -16,6 +16,62 @@
 
 namespace Slang
 {
+// Add to `dirtyFuncs` every top-level function or generic whose code may be affected by a change
+// to `value`: `value` itself if it is one, every one that uses it, and, transitively, every one
+// that uses a global instruction (a type, `specialize`, witness table, ...) that uses it. A use
+// from a decoration inside a top-level function or generic also counts as a use of that top-level
+// instruction (its users are followed too), because analyses such as the side-effect query read
+// the decorations of callees and of their associated functions. `visited` and `workList` are
+// caller-owned scratch storage.
+static void markAffectedCodeDirty(
+    IRInst* value,
+    HashSet<IRInst*>& dirtyFuncs,
+    HashSet<IRInst*>& visited,
+    List<IRInst*>& workList)
+{
+    auto getTopLevel = [](IRInst* inst)
+    {
+        while (inst->getParent() && inst->getParent()->getOp() != kIROp_ModuleInst)
+            inst = inst->getParent();
+        return inst;
+    };
+
+    workList.clear();
+    auto add = [&](IRInst* inst)
+    {
+        if (visited.add(inst))
+            workList.add(inst);
+    };
+    add(value);
+    // The callers of a function in a generic reference the generic, through a `specialize`.
+    if (auto generic = findOuterGeneric(value))
+        add(generic);
+    for (Index i = 0; i < workList.getCount(); i++)
+    {
+        auto inst = workList[i];
+        auto topLevel = getTopLevel(inst);
+        if (as<IRGlobalValueWithCode>(topLevel))
+            dirtyFuncs.add(topLevel);
+        for (auto use = inst->firstUse; use; use = use->nextUse)
+        {
+            auto user = use->getUser();
+            auto userTopLevel = getTopLevel(user);
+            if (!as<IRGlobalValueWithCode>(userTopLevel))
+            {
+                add(userTopLevel);
+                continue;
+            }
+            dirtyFuncs.add(userTopLevel);
+            for (auto p = user; p != userTopLevel; p = p->getParent())
+            {
+                if (as<IRDecoration>(p))
+                    add(userTopLevel);
+                    break;
+            }
+        }
+    }
+}
+
 IRSimplificationOptions IRSimplificationOptions::getDefault(TargetProgram* targetProgram)
 {
     IRSimplificationOptions result;
@@ -75,6 +131,27 @@ void simplifyIR(
     const int kMaxFuncIterations = 16;
     int iterationCounter = 0;
 
+    // The per-function passes below are deterministic and run on each function until it stops
+    // changing (or `kMaxFuncIterations` is reached). Besides the function body, they read only
+    // callee decorations (`ReadNone`/`NoSideEffect`, written here only by
+    // `propagateFuncProperties`) and module-level instructions. A function they left unchanged
+    // would be left unchanged again, unless one of those inputs changed since. So after the first
+    // iteration we only revisit the functions in `dirtyFuncs`:
+    // - every function that changed in the previous iteration (it may not have converged, and its
+    //   changes may affect functions processed before it);
+    // - the users of a function whose side-effect properties changed, and of a generic whose
+    //   unused parameters were removed (`markAffectedCodeDirty`).
+    // Any other module-level change revisits every function. `removeRedundancy` also does, because
+    // `tryRemoveRedundantStore` reads the uses of a global variable from other functions.
+    // Termination is unchanged: `kMaxIterations` bounds the outer loop.
+    HashSet<IRInst*> dirtyFuncs;
+    HashSet<IRInst*> nextDirtyFuncs;
+    List<IRFunc*> propertyChangedFuncs;
+    List<IRInst*> changedValues;
+    HashSet<IRInst*> markVisited;
+    List<IRInst*> markWorkList;
+    bool allDirty = true;
+
     while (changed && iterationCounter < kMaxIterations)
     {
         if (sink && sink->getErrorCount())
@@ -83,24 +160,44 @@ void simplifyIR(
         changed = false;
         options.deadCodeElimOptions.calleeSideEffectCache->clear();
 
-        changed |= deduplicateGenericChildren(module);
-        changed |= propagateFuncProperties(module);
-        changed |= removeUnusedGenericParam(module);
-        changed |= applySparseConditionalConstantPropagationForGlobalScope(module, target, sink);
-        changed |= peepholeOptimizeGlobalScope(target, module);
-        changed |= trimOptimizableTypes(module);
-
+        propertyChangedFuncs.clear();
+        changedValues.clear();
+        bool globalChanged = false;
+        globalChanged |= deduplicateGenericChildren(module);
+        bool propertiesChanged = propagateFuncProperties(module, &propertyChangedFuncs);
+        bool genericParamsChanged = removeUnusedGenericParam(module, &changedValues);
+        globalChanged |=
+            applySparseConditionalConstantPropagationForGlobalScope(module, target, sink);
+        globalChanged |= peepholeOptimizeGlobalScope(target, module);
+        globalChanged |= trimOptimizableTypes(module);
+        changed |= globalChanged | propertiesChanged | genericParamsChanged;
+        if (globalChanged || options.removeRedundancy)
+            allDirty = true;
+        if (!allDirty)
+        {
+            markVisited.clear();
+            for (auto f : propertyChangedFuncs)
+                markAffectedCodeDirty(f, dirtyFuncs, markVisited, markWorkList);
+            for (auto v : changedValues)
+                markAffectedCodeDirty(v, dirtyFuncs, markVisited, markWorkList);
+        }
+        nextDirtyFuncs.clear();
         for (auto inst : module->getGlobalInsts())
         {
             auto func = as<IRGlobalValueWithCode>(inst);
             if (!func)
                 continue;
+            if (!allDirty && !dirtyFuncs.contains(func))
+                continue;
             bool funcChanged = true;
+            bool funcEverChanged = false;
             int funcIterationCount = 0;
             while (funcChanged && funcIterationCount < kMaxFuncIterations)
             {
-
-                eliminateDeadCode(func, options.deadCodeElimOptions);
+                // From the third round on, the previous round ended with dead-code elimination
+                // and nothing has changed since (`constructSSA` only runs in the first round).
+                if (funcIterationCount < 2)
+                    eliminateDeadCode(func, options.deadCodeElimOptions);
                 funcChanged = false;
                 funcChanged |= applySparseConditionalConstantPropagation(func, target, sink);
                 funcChanged |= peepholeOptimize(target, func);
@@ -120,9 +217,14 @@ void simplifyIR(
                 if (funcIterationCount == 0)
                     funcChanged |= constructSSA(func);
                 changed |= funcChanged;
+                funcEverChanged |= funcChanged;
                 funcIterationCount++;
             }
+            if (funcEverChanged)
+                nextDirtyFuncs.add(func);
         }
+        Swap(dirtyFuncs, nextDirtyFuncs);
+        allDirty = false;
         iterationCounter++;
     }
     eliminateDeadCode(module, options.deadCodeElimOptions);

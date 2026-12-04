@@ -141,7 +141,10 @@ public:
     }
 };
 
-bool propagateFuncPropertiesImpl(IRModule* module, FuncPropertyPropagationContext* context)
+bool propagateFuncPropertiesImpl(
+    IRModule* module,
+    FuncPropertyPropagationContext* context,
+    List<IRFunc*>* outChangedFuncs)
 {
     bool result = false;
     List<IRFunc*> workList;
@@ -230,6 +233,8 @@ bool propagateFuncPropertiesImpl(IRModule* module, FuncPropertyPropagationContex
 
             if (context->propagate(builder, f))
             {
+                if (outChangedFuncs)
+                    outChangedFuncs->add(f);
                 addCallersToWorkList(f);
                 changed = true;
             }
@@ -325,13 +330,13 @@ public:
     }
 };
 
-bool propagateFuncProperties(IRModule* module)
+bool propagateFuncProperties(IRModule* module, List<IRFunc*>* outChangedFuncs)
 {
     ReadNoneFuncPropertyPropagationContext readNoneContext;
-    bool changed = propagateFuncPropertiesImpl(module, &readNoneContext);
+    bool changed = propagateFuncPropertiesImpl(module, &readNoneContext, outChangedFuncs);
 
     NoSideEffectFuncPropertyPropagationContext noSideEffectContext;
-    changed |= propagateFuncPropertiesImpl(module, &noSideEffectContext);
+    changed |= propagateFuncPropertiesImpl(module, &noSideEffectContext, outChangedFuncs);
 
     return changed;
 }
