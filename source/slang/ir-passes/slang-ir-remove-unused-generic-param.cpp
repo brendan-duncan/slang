@@ -8,10 +8,12 @@ namespace Slang
 {
 struct RemoveUnusedGenericParamContext : InstPassBase
 {
-    RemoveUnusedGenericParamContext(IRModule* inModule)
-        : InstPassBase(inModule)
+    RemoveUnusedGenericParamContext(IRModule* inModule, List<IRInst*>* inChangedValues)
+        : InstPassBase(inModule), changedValues(inChangedValues)
     {
     }
+
+    List<IRInst*>* changedValues;
 
     bool processModule()
     {
@@ -106,6 +108,8 @@ struct RemoveUnusedGenericParamContext : InstPassBase
                     }
                     genInst->replaceUsesWith(returnVal);
                     genInst->removeAndDeallocate();
+                    if (changedValues)
+                        changedValues->add(returnVal);
                 }
                 else
                 {
@@ -134,10 +138,14 @@ struct RemoveUnusedGenericParamContext : InstPassBase
                             specialize->transferDecorationsTo(newSpecialize);
                             specialize->replaceUsesWith(newSpecialize);
                             specialize->removeAndDeallocate();
+                            if (changedValues)
+                                changedValues->add(newSpecialize);
                         }
                     }
                     for (auto param : paramsToRemove)
                         param->removeAndDeallocate();
+                    if (changedValues)
+                        changedValues->add(genInst);
                 }
             skipOptimization:;
             }
@@ -146,9 +154,10 @@ struct RemoveUnusedGenericParamContext : InstPassBase
     }
 };
 
-bool removeUnusedGenericParam(IRModule* module)
+bool removeUnusedGenericParam(IRModule* module, List<IRInst*>* outChangedValues)
 {
-    RemoveUnusedGenericParamContext context = RemoveUnusedGenericParamContext(module);
+    RemoveUnusedGenericParamContext context =
+        RemoveUnusedGenericParamContext(module, outChangedValues);
     return context.processModule();
 }
 

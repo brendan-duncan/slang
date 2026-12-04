@@ -11,6 +11,7 @@
 namespace Slang
 {
 
+
 struct CFGSimplificationContext
 {
     RefPtr<RegionTree> regionTree;
@@ -213,15 +214,20 @@ static bool doesLoopHasSideEffect(
         if (!relatedAddrs)
             return true;
 
-        // For all related address of `addr` that may alias with it, we check their uses.
+        // For all related address of `addr` that may alias with it, we check their uses. The alias
+        // query is the expensive part, so it is only made for an address that has a use outside
+        // the loop.
         for (auto relatedAddr : *relatedAddrs)
         {
-            if (!canAddressesPotentiallyAlias(func, relatedAddr, addr))
-                continue;
+            int mayAlias = -1;
             for (auto use = relatedAddr->firstUse; use; use = use->nextUse)
             {
                 if (!loopBlocks.contains(as<IRBlock>(use->getUser()->getParent())))
                 {
+                    if (mayAlias < 0)
+                        mayAlias = canAddressesPotentiallyAlias(func, relatedAddr, addr) ? 1 : 0;
+                    if (!mayAlias)
+                        break;
                     // Is this use reachable from the loop header?
                     if (reachability.isInstReachable(loopInst, use->getUser()))
                         return true;
@@ -231,7 +237,6 @@ static bool doesLoopHasSideEffect(
 
         return false;
     };
-
     for (auto b : blocks)
     {
         for (auto inst : b->getChildren())
@@ -852,8 +857,6 @@ static bool processFunc(IRGlobalValueWithCode* func, CFGSimplificationOptions op
 
     IRBuilder builder(func->getModule());
 
-    bool isReachabilityContextValid = false;
-    ReachabilityContext reachabilityContext;
     CFGSimplificationContext simplificationContext;
 
     bool changed = false;
@@ -888,49 +891,8 @@ static bool processFunc(IRGlobalValueWithCode* func, CFGSimplificationOptions op
                         changed = true;
                     }
 
-                    // If there isn't any actual back jumps into loop target and there is a trivial
-                    // break at the end of the loop, we can remove the header and turn it into
-                    // a normal branch.
-                    auto targetBlock = loop->getTargetBlock();
-                    if (!simplificationContext.domTree)
-                        simplificationContext.domTree = computeDominatorTree(func);
-                    if (options.removeTrivialSingleIterationLoops &&
-                        isTrivialSingleIterationLoop(simplificationContext.domTree, func, loop))
-                    {
-                        builder.setInsertBefore(loop);
-                        List<IRInst*> args;
-                        for (UInt i = 0; i < loop->getArgCount(); i++)
-                        {
-                            args.add(loop->getArg(i));
-                        }
-                        builder.emitBranch(targetBlock, args.getCount(), args.getBuffer());
-                        loop->removeAndDeallocate();
-                        simplificationContext = CFGSimplificationContext();
-                        changed = true;
-                    }
-                    else if (options.removeSideEffectFreeLoops)
-                    {
-                        if (!isReachabilityContextValid)
-                        {
-                            isReachabilityContextValid = true;
-                            reachabilityContext = ReachabilityContext(func);
-                        }
-                        if (!doesLoopHasSideEffect(
-                                simplificationContext,
-                                reachabilityContext,
-                                func,
-                                loop))
-                        {
-                            // The loop isn't computing anything useful outside the loop.
-                            // We can delete the entire loop.
-                            builder.setInsertBefore(loop);
-                            SLANG_ASSERT(loop->getBreakBlock()->getFirstParam() == nullptr);
-                            builder.emitBranch(loop->getBreakBlock());
-                            loop->removeAndDeallocate();
-                            simplificationContext = CFGSimplificationContext();
-                            changed = true;
-                        }
-                    }
+                    // Removing the loop itself needs the dominator tree, which every edit in this
+                    // walk invalidates. That is done for all loops at once after the walk.
                 }
                 else if (auto condBranch = as<IRIfElse>(block->getTerminator()))
                 {
@@ -1029,7 +991,84 @@ static bool processFunc(IRGlobalValueWithCode* func, CFGSimplificationOptions op
         }
         bool blocksRemoved = removeDeadBlocks(func);
         changed |= blocksRemoved;
-        if (!blocksRemoved)
+
+        // Remove trivial single-iteration loops and loops without side effects. This runs after
+        // the walk so that all loops share one dominator tree, instead of rebuilding it for each
+        // loop after the edits made in between, which made this pass quadratic in the number of
+        // loops for large (fully inlined) functions. Removing a trivial loop keeps the tree valid;
+        // removing a side-effect-free loop invalidates it and ends the sweep.
+        bool loopsRemoved = false;
+        if (options.removeTrivialSingleIterationLoops || options.removeSideEffectFreeLoops)
+        {
+            if (!simplificationContext.domTree)
+                simplificationContext.domTree = computeDominatorTree(func);
+            // Only reachable loops: `removeDeadBlocks` keeps unreachable cycles (such as the body
+            // of a removed loop, whose header is still used by its back edge), and editing those
+            // would only cost extra rounds.
+            List<IRLoop*> loops;
+            for (auto block : func->getBlocks())
+            {
+                if (simplificationContext.domTree->isUnreachable(block))
+                    continue;
+                if (auto loop = as<IRLoop>(block->getTerminator()))
+                    loops.add(loop);
+            }
+            bool isReachabilityContextValid = false;
+            ReachabilityContext reachabilityContext;
+            for (auto loop : loops)
+            {
+                auto targetBlock = loop->getTargetBlock();
+                if (!simplificationContext.domTree)
+                    simplificationContext.domTree = computeDominatorTree(func);
+                bool isTrivialLoop =
+                    options.removeTrivialSingleIterationLoops &&
+                    isTrivialSingleIterationLoop(simplificationContext.domTree, func, loop);
+                if (isTrivialLoop)
+                {
+                    builder.setInsertBefore(loop);
+                    List<IRInst*> args;
+                    for (UInt i = 0; i < loop->getArgCount(); i++)
+                    {
+                        args.add(loop->getArg(i));
+                    }
+                    builder.emitBranch(targetBlock, args.getCount(), args.getBuffer());
+                    loop->removeAndDeallocate();
+                    // A loop's only CFG successor is its target block, so this edit keeps every
+                    // edge, and the dominator tree stays valid. The region queries read the
+                    // terminators from the IR, so they see that this loop is gone.
+                    loopsRemoved = true;
+                }
+                else if (options.removeSideEffectFreeLoops)
+                {
+                    if (!isReachabilityContextValid)
+                    {
+                        isReachabilityContextValid = true;
+                        reachabilityContext = ReachabilityContext(func);
+                    }
+                    bool loopHasSideEffect = doesLoopHasSideEffect(
+                        simplificationContext,
+                        reachabilityContext,
+                        func,
+                        loop);
+                    if (!loopHasSideEffect)
+                    {
+                        // The loop isn't computing anything useful outside the loop.
+                        // We can delete the entire loop.
+                        builder.setInsertBefore(loop);
+                        SLANG_ASSERT(loop->getBreakBlock()->getFirstParam() == nullptr);
+                        builder.emitBranch(loop->getBreakBlock());
+                        loop->removeAndDeallocate();
+                        simplificationContext = CFGSimplificationContext();
+                        loopsRemoved = true;
+                        // The dominator tree no longer matches the CFG. Stop here; the next
+                        // round rebuilds it and handles the remaining reachable loops.
+                        break;
+                    }
+                }
+            }
+        }
+        changed |= loopsRemoved;
+        if (!blocksRemoved && !loopsRemoved)
             break;
     }
     if (changed)
