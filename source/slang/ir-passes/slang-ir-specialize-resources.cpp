@@ -189,6 +189,24 @@ struct ResourceParameterSpecializationCondition : FunctionCallSpecializeConditio
 
         return false;
     }
+
+    bool isParamSuitableForSpecialization(IRParam* param, IRInst* arg) override
+    {
+        // A struct of resources whose fields are not all assigned is split by
+        // `legalizeResourceTypes` into one argument per field, and an unassigned field becomes an
+        // undefined argument. The specialized callee gets an undefined value of its own (see
+        // `getSpecializedValueForArg`), which is as good, since every use of either is undefined
+        // behavior. Rejecting it would leave the call, and so the arguments for the other fields,
+        // unspecialized.
+        //
+        // Only WGSL accepts it: WGSL storage textures are the case where an unspecialized call is
+        // wrong (see `isIllegalWGSLParameterType`). SPIR-V specializes calls with undefined opaque
+        // handles in `eliminateUndefinedOpaqueHandles`, and D3D targets also use this query to
+        // decide which resource arguments need not be inlined.
+        if (as<IRUndefined>(arg) && isWGPUTarget(targetRequest))
+            return true;
+        return FunctionCallSpecializeCondition::isParamSuitableForSpecialization(param, arg);
+    }
 };
 
 bool specializeResourceParameters(CodeGenContext* codeGenContext, IRModule* module)
