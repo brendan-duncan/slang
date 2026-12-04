@@ -15941,6 +15941,9 @@ RefPtr<IRModule> generateIRForTranslationUnit(
     RefPtr<IRModule> module = IRModule::create(session);
 
     module->setName(translationUnit->getModuleDecl()->getName());
+    module->setMinPrecisionAs32Bit(
+        compileRequest->getLinkage()->m_optionSet.getBoolOption(
+            CompilerOptionName::MinPrecisionAs32Bit));
 
     IRBuilder builderStorage(module);
     IRBuilder* builder = &builderStorage;
@@ -16373,6 +16376,8 @@ struct SpecializedComponentTypeIRGenContext : ComponentTypeVisitor
         context = &contextStorage;
 
         RefPtr<IRModule> module = IRModule::create(session);
+        module->setMinPrecisionAs32Bit(
+            option.getBoolOption(CompilerOptionName::MinPrecisionAs32Bit));
 
         IRBuilder builderStorage(module);
         builder = &builderStorage;
@@ -16527,6 +16532,8 @@ struct TypeConformanceIRGenContext
         context = &contextStorage;
 
         RefPtr<IRModule> module = IRModule::create(session);
+        module->setMinPrecisionAs32Bit(
+            linkage->m_optionSet.getBoolOption(CompilerOptionName::MinPrecisionAs32Bit));
 
         IRBuilder builderStorage(module);
         builder = &builderStorage;

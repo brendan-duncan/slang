@@ -2158,6 +2158,13 @@ public:
     SLANG_FORCE_INLINE IRModuleInst* getModuleInst() const { return m_moduleInst; }
     SLANG_FORCE_INLINE MemoryArena& getMemoryArena() { return m_memoryArena; }
 
+    /// With `-min-precision-as-32bit` every 16-bit type is compiled at 32 bits, so a `half`
+    /// literal keeps `float` precision instead of being rounded to 16 bits when it is created.
+    /// Must be set before any literal is added to the module: IR lowering sets it from the
+    /// options when it creates a module, and linking sets it on the linked module.
+    SLANG_FORCE_INLINE bool isMinPrecisionAs32Bit() const { return m_minPrecisionAs32Bit; }
+    SLANG_FORCE_INLINE void setMinPrecisionAs32Bit(bool value) { m_minPrecisionAs32Bit = value; }
+
     SLANG_FORCE_INLINE IBoxValue<SourceMap>* getObfuscatedSourceMap() const
     {
         return m_obfuscatedSourceMap;
@@ -2324,6 +2331,8 @@ private:
 
     /// Holds the obfuscated source map for this module if applicable
     ComPtr<IBoxValue<SourceMap>> m_obfuscatedSourceMap;
+
+    bool m_minPrecisionAs32Bit = false;
 
     Dictionary<IRInst*, IRAnalysis> m_mapInstToAnalysis;
 

@@ -1789,6 +1789,10 @@ void initializeSharedSpecContext(
         module = IRModule::create(session);
     }
 
+    // Literals are cloned into the linked module, so its literal precision must be set first.
+    if (targetReq && targetReq->getOptionSet().getBoolOption(CompilerOptionName::MinPrecisionAs32Bit))
+        module->setMinPrecisionAs32Bit(true);
+
     sharedContext->builderStorage = IRBuilder(module);
 
     sharedContext->module = module;

@@ -12,7 +12,8 @@ typedef float float32_t;
 // which keeps them distinct from `float`/`int`/`uint` for overload resolution. With
 // `-min-precision-as-32bit` they are lowered back to 32 bits after linking, matching DXC's default.
 // That lowering (`lowerMinPrecisionTypes`) cannot distinguish them from an explicit `half` or
-// `int16_t`, so it demotes all 16-bit types.
+// `int16_t`, so it demotes all 16-bit types. Type layout and half literals follow the option too
+// (`_getLayoutBaseType`, `IRModule::isMinPrecisionAs32Bit`).
 /// @category scalar_types
 typedef half min16float;
 /// @category scalar_types
