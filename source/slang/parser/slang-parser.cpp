@@ -9597,6 +9597,33 @@ static Expr* parseFloatingPointLiteralExpr(Parser* parser)
     FloatingPointLiteralValue value =
         getFloatingPointLiteralValue(token, literalType, isOutOfRange, precisionLost, errorContent);
 
+    // With -min-precision-as-32bit a `half` is compiled at 32 bits, so a half-suffixed literal
+    // (`0.2h`) keeps float precision, as with DXC without -enable-16bit-types. Re-read it without
+    // the suffix; the literal still has type `half`.
+    if (literalType == FloatingPointLiteralType::Half &&
+        parser->options.optionSet.getBoolOption(CompilerOptionName::MinPrecisionAs32Bit))
+    {
+        Token floatToken = token;
+        // The half suffixes are h, H, hf, HF, fh and FH (see getFloatingPointLiteralValue).
+        UnownedStringSlice content = token.getContent();
+        Index suffixLength = 1;
+        for (const char* twoCharSuffix : {"hf", "HF", "fh", "FH"})
+        {
+            if (content.endsWith(UnownedStringSlice(twoCharSuffix)))
+                suffixLength = 2;
+        }
+        floatToken.setContent(content.head(content.getLength() - suffixLength));
+        FloatingPointLiteralType floatLiteralType{};
+        isOutOfRange = false;
+        precisionLost = false;
+        value = getFloatingPointLiteralValue(
+            floatToken,
+            floatLiteralType,
+            isOutOfRange,
+            precisionLost,
+            errorContent);
+    }
+
     BaseType suffixBaseType = BaseType::Float;
     bool diagnosed{};
 

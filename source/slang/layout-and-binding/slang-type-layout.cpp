@@ -4568,6 +4568,27 @@ RefPtr<StructuredBufferTypeLayout> createStructuredBufferTypeLayout(
     }
 }
 
+// The base type a value of `baseType` is stored as. Under `-min-precision-as-32bit` every 16-bit
+// type is compiled at 32 bits (see `lowerMinPrecisionTypes`), so it must also be laid out at 32
+// bits, or reflection reports offsets and sizes the generated code does not use.
+static BaseType _getLayoutBaseType(BaseType baseType, const TypeLayoutContext& context)
+{
+    if (!context.targetReq ||
+        !context.targetReq->getOptionSet().getBoolOption(CompilerOptionName::MinPrecisionAs32Bit))
+        return baseType;
+    switch (baseType)
+    {
+    case BaseType::Half:
+        return BaseType::Float;
+    case BaseType::Int16:
+        return BaseType::Int;
+    case BaseType::UInt16:
+        return BaseType::UInt;
+    default:
+        return baseType;
+    }
+}
+
 /// Create layout information for the given `type`.
 ///
 /// This internal routine returns both the constructed type
@@ -5556,7 +5577,7 @@ static TypeLayoutResult _createTypeLayout(TypeLayoutContext& context, Type* type
     else if (auto basicType = as<BasicExpressionType>(type))
     {
         return createSimpleTypeLayout(
-            rules->GetScalarLayout(basicType->getBaseType(), context),
+            rules->GetScalarLayout(_getLayoutBaseType(basicType->getBaseType(), context), context),
             type,
             rules);
     }
@@ -5607,7 +5628,7 @@ static TypeLayoutResult _createTypeLayout(TypeLayoutContext& context, Type* type
         BaseType elementBaseType = BaseType::Void;
         if (auto elementBasicType = as<BasicExpressionType>(elementType))
         {
-            elementBaseType = elementBasicType->getBaseType();
+            elementBaseType = _getLayoutBaseType(elementBasicType->getBaseType(), context);
         }
 
         auto info = rules->GetVectorLayout(elementBaseType, element.info, elementCount);
@@ -5638,7 +5659,7 @@ static TypeLayoutResult _createTypeLayout(TypeLayoutContext& context, Type* type
         BaseType elementBaseType = BaseType::Void;
         if (auto elementBasicType = as<BasicExpressionType>(elementType))
         {
-            elementBaseType = elementBasicType->getBaseType();
+            elementBaseType = _getLayoutBaseType(elementBasicType->getBaseType(), context);
         }
 
         // The `GetMatrixLayout` implementation in the layout rules
@@ -6346,7 +6367,7 @@ RefPtr<TypeLayout> getSimpleVaryingParameterTypeLayout(
 
     if (auto basicType = as<BasicExpressionType>(type))
     {
-        auto baseType = basicType->getBaseType();
+        auto baseType = _getLayoutBaseType(basicType->getBaseType(), context);
 
         RefPtr<TypeLayout> typeLayout = new TypeLayout();
         typeLayout->type = type;
@@ -6396,7 +6417,7 @@ RefPtr<TypeLayout> getSimpleVaryingParameterTypeLayout(
         BaseType elementBaseType = BaseType::Void;
         if (auto elementBasicType = as<BasicExpressionType>(elementType))
         {
-            elementBaseType = elementBasicType->getBaseType();
+            elementBaseType = _getLayoutBaseType(elementBasicType->getBaseType(), context);
         }
 
         // Note that we do *not* add any resource usage to the type
@@ -6432,7 +6453,7 @@ RefPtr<TypeLayout> getSimpleVaryingParameterTypeLayout(
         BaseType elementBaseType = BaseType::Void;
         if (auto elementBasicType = as<BasicExpressionType>(elementType))
         {
-            elementBaseType = elementBasicType->getBaseType();
+            elementBaseType = _getLayoutBaseType(elementBasicType->getBaseType(), context);
         }
 
         // Just as for `_createTypeLayout`, we need to handle row- and

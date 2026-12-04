@@ -2580,7 +2580,10 @@ IRInst* IRBuilder::getFloatValue(IRType* type, IRFloatingPointValue inValue)
         keyInst.value.floatVal = FloatBitsToDouble(DoubleToFloatBits(inValue));
         break;
     case kIROp_HalfType:
-        keyInst.value.floatVal = HalfToFloat(FloatToHalf((float)inValue));
+        if (getModule()->isMinPrecisionAs32Bit())
+            keyInst.value.floatVal = FloatBitsToDouble(DoubleToFloatBits(inValue));
+        else
+            keyInst.value.floatVal = HalfToFloat(FloatToHalf((float)inValue));
         break;
     case kIROp_FloatE4M3Type:
         keyInst.value.floatVal = FloatE4M3ToFloat(FloatToFloatE4M3((float)inValue));
