@@ -19,11 +19,12 @@ namespace Slang
 // Nothing after this pass creates a 16-bit type, since the pass runs before specialization and
 // the lowered types no longer exist in the module for specialization to reintroduce.
 
-static bool isLoweredScalarType(IRInst* inst)
+static bool isLoweredScalarType(IRInst* inst, bool lowerHalf)
 {
     switch (inst->getOp())
     {
     case kIROp_HalfType:
+        return lowerHalf;
     case kIROp_Int16Type:
     case kIROp_UInt16Type:
         return true;
@@ -33,24 +34,24 @@ static bool isLoweredScalarType(IRInst* inst)
 }
 
 /// Whether `type` is, or is built from, a type this pass replaces (`vector<half,2>`, ...).
-static bool containsLoweredType(IRInst* type, HashSet<IRInst*>& visited)
+static bool containsLoweredType(IRInst* type, bool lowerHalf, HashSet<IRInst*>& visited)
 {
     if (!type || !as<IRType>(type) || !visited.add(type))
         return false;
-    if (isLoweredScalarType(type))
+    if (isLoweredScalarType(type, lowerHalf))
         return true;
     for (UInt i = 0; i < type->getOperandCount(); i++)
     {
-        if (containsLoweredType(type->getOperand(i), visited))
+        if (containsLoweredType(type->getOperand(i), lowerHalf, visited))
             return true;
     }
     return false;
 }
 
-static bool containsLoweredType(IRInst* type)
+static bool containsLoweredType(IRInst* type, bool lowerHalf)
 {
     HashSet<IRInst*> visited;
-    return containsLoweredType(type, visited);
+    return containsLoweredType(type, lowerHalf, visited);
 }
 
 /// The type a `TypeEquals` operand stands for: the operand itself when it is a type, else its
@@ -68,7 +69,7 @@ static IRInst* getComparedType(IRInst* operand)
 /// this pass has run no 16-bit type remains, so such a test is false. Folding it first keeps the
 /// replacement below from turning `half` into `float` and making the test true, which would
 /// send `float` code down the 16-bit path (`copysign` would mask with 16-bit sign bits).
-static void foldTypeTestsAgainstLoweredTypes(IRModule* module)
+static void foldTypeTestsAgainstLoweredTypes(IRModule* module, bool lowerHalf)
 {
     List<IRInst*> foldable;
     List<IRInst*> workList;
@@ -90,7 +91,8 @@ static void foldTypeTestsAgainstLoweredTypes(IRModule* module)
             left = isType->getValue()->getDataType();
             right = isType->getTypeOperand();
         }
-        if (left && right && containsLoweredType(left) != containsLoweredType(right))
+        if (left && right &&
+            containsLoweredType(left, lowerHalf) != containsLoweredType(right, lowerHalf))
             foldable.add(inst);
 
         for (auto child : inst->getChildren())
@@ -108,9 +110,9 @@ static void foldTypeTestsAgainstLoweredTypes(IRModule* module)
     }
 }
 
-void lowerMinPrecisionTypes(IRModule* module)
+void lowerMinPrecisionTypes(IRModule* module, bool lowerHalf)
 {
-    foldTypeTestsAgainstLoweredTypes(module);
+    foldTypeTestsAgainstLoweredTypes(module, lowerHalf);
 
     IRBuilder builder(module);
     builder.setInsertInto(module);
@@ -125,7 +127,8 @@ void lowerMinPrecisionTypes(IRModule* module)
         switch (inst->getOp())
         {
         case kIROp_HalfType:
-            halfTypes.add(inst);
+            if (lowerHalf)
+                halfTypes.add(inst);
             break;
         case kIROp_Int16Type:
             int16Types.add(inst);

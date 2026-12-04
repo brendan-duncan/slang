@@ -385,6 +385,35 @@ BufferElementTypeLoweringPolicy* getBufferElementTypeLoweringPolicy(
 
 TypeLoweringConfig getTypeLoweringConfigForBuffer(TargetProgram* target, IRType* bufferType);
 
+// Applies a reshape opcode (`VectorReshape`, `MakeVectorFromScalar`) between a value and its
+// 16-byte padded storage vector. Those opcodes keep the element type, so when the stored element
+// type differs from the logical one (half stored as float), the value is also cast: before the
+// reshape when packing, after it when unpacking.
+static IRInst* emitReshapeConversion(IRBuilder& builder, IRType* resultType, IROp op, IRInst* val)
+{
+    auto valType = val->getDataType();
+    auto resultVector = as<IRVectorType>(resultType);
+    auto valVector = as<IRVectorType>(valType);
+    IRType* resultElementType = resultVector ? resultVector->getElementType() : resultType;
+    IRType* valElementType = valVector ? valVector->getElementType() : valType;
+    if (resultElementType == valElementType ||
+        (op != kIROp_VectorReshape && op != kIROp_MakeVectorFromScalar))
+        return builder.emitIntrinsicInst(resultType, op, 1, &val);
+
+    if (op == kIROp_MakeVectorFromScalar)
+    {
+        auto castVal = builder.emitCast(resultElementType, val);
+        return builder.emitIntrinsicInst(resultType, op, 1, &castVal);
+    }
+
+    // Reshape in the stored element type, then cast to the result's element type.
+    IRType* reshapedType = resultVector
+        ? builder.getVectorType(valElementType, resultVector->getElementCount())
+        : valElementType;
+    auto reshaped = builder.emitIntrinsicInst(reshapedType, op, 1, &val);
+    return builder.emitCast(resultType, reshaped);
+}
+
 IRInst* ConversionMethod::apply(IRBuilder& builder, IRType* resultType, IRInst* operandAddr)
 {
     if (!*this)
@@ -394,7 +423,7 @@ IRInst* ConversionMethod::apply(IRBuilder& builder, IRType* resultType, IRInst* 
     else
     {
         auto val = builder.emitLoad(operandAddr);
-        return builder.emitIntrinsicInst(resultType, op, 1, &val);
+        return emitReshapeConversion(builder, resultType, op, val);
     }
 }
 
@@ -412,11 +441,11 @@ void ConversionMethod::applyDestinationDriven(IRBuilder& builder, IRInst* dest, 
     }
     else
     {
-        auto val = builder.emitIntrinsicInst(
+        auto val = emitReshapeConversion(
+            builder,
             tryGetPointedToOrBufferElementType(&builder, dest->getDataType()),
             op,
-            1,
-            &operand);
+            operand);
         builder.emitStore(dest, val);
     }
 }
@@ -2974,20 +3003,22 @@ struct DefaultBufferElementTypeLoweringPolicy : BufferElementTypeLoweringPolicy
             auto structKey = builder.createStructKey();
             builder.addNameHintDecoration(structKey, UnownedStringSlice("data"));
             auto vectorSize = isColMajor ? matrixType->getRowCount() : matrixType->getColumnCount();
+            auto storageElementType =
+                getMatrixStorageElementType(matrixType->getElementType(), config);
             if (config.layoutRuleName == IRTypeLayoutRuleName::Std140 &&
                 shouldTranslateArrayElementTo16ByteAlignedVectorForConstantBuffer())
             {
                 // For constant buffer layout, we need to use 16-byte aligned vector if
-                // we are required to ensure array element types has 16-byte stride.
+                // we are required to ensure array element types has 16-byte stride. The padding
+                // depends on the size of the stored element, which may differ from the matrix
+                // element (`half` stored as `float` with `-wgsl-half-alias`).
                 vectorSize = builder.getIntValue(get16ByteAlignedVectorElementCount(
                     target,
-                    matrixType->getElementType(),
+                    storageElementType,
                     getIntVal(vectorSize)));
             }
 
-            auto vectorType = builder.getVectorType(
-                getMatrixStorageElementType(matrixType->getElementType(), config),
-                vectorSize);
+            auto vectorType = builder.getVectorType(storageElementType, vectorSize);
             IRSizeAndAlignment elementSizeAlignment;
             getSizeAndAlignment(
                 target->getTargetReq(),
@@ -3565,6 +3596,33 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
         return true;
     }
 
+    // With `-wgsl-half-alias`, `half` stays 16-bit in code but is laid out at 32 bits (as with
+    // `-min-precision-as-32bit`), and the alias may be `f32` or `f16` at run time. Buffers store
+    // it as `f32` either way, converting at each access.
+    bool isHalfStoredAsFloat()
+    {
+        auto& optionSet = target->getOptionSet();
+        return optionSet.getBoolOption(CompilerOptionName::MinPrecisionAs32Bit) &&
+               optionSet.hasOption(CompilerOptionName::WGSLHalfAlias);
+    }
+
+    bool needsElementLowering(IRType* elementType) override
+    {
+        auto scalarType = elementType;
+        if (auto vectorType = as<IRVectorType>(elementType))
+            scalarType = vectorType->getElementType();
+        if (as<IRHalfType>(scalarType) && isHalfStoredAsFloat())
+            return true;
+        return DefaultBufferElementTypeLoweringPolicy::needsElementLowering(elementType);
+    }
+
+    bool shouldLowerMatrixType(IRMatrixType* matrixType, TypeLoweringConfig config) override
+    {
+        if (as<IRHalfType>(matrixType->getElementType()) && isHalfStoredAsFloat())
+            return true;
+        return DefaultBufferElementTypeLoweringPolicy::shouldLowerMatrixType(matrixType, config);
+    }
+
     // WGSL `bool` is not host-shareable, so it cannot appear in uniform or storage buffers.
     // Store `bool`/`vector<bool, N>` as `u32`/`vecN<u32>` (the 4-byte layout `bool` already has)
     // and convert at each access.
@@ -3574,6 +3632,20 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
         auto vectorType = as<IRVectorType>(type);
         if (vectorType)
             scalarType = vectorType->getElementType();
+        if (as<IRHalfType>(scalarType) && isHalfStoredAsFloat())
+        {
+            IRBuilder builder(type);
+            builder.setInsertBefore(type);
+            LoweredElementTypeInfo info = {};
+            info.originalType = type;
+            info.loweredType = builder.getBasicType(BaseType::Float);
+            if (vectorType)
+                info.loweredType =
+                    builder.getVectorType(info.loweredType, vectorType->getElementCount());
+            info.convertLoweredToOriginal = kIROp_FloatCast;
+            info.convertOriginalToLowered = kIROp_FloatCast;
+            return info;
+        }
         if (as<IRBoolType>(scalarType))
         {
             IRBuilder builder(type);
@@ -3607,6 +3679,12 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
             IRBuilder builder(elementType);
             builder.setInsertBefore(elementType);
             return builder.getUIntType();
+        }
+        if (as<IRHalfType>(elementType) && isHalfStoredAsFloat())
+        {
+            IRBuilder builder(elementType);
+            builder.setInsertBefore(elementType);
+            return builder.getBasicType(BaseType::Float);
         }
         return DefaultBufferElementTypeLoweringPolicy::getMatrixStorageElementType(elementType, config);
     }

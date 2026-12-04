@@ -1064,7 +1064,8 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Compile 16-bit types at 32 bits: the HLSL minimum-precision types (min16float, "
          "min16int, ...), which Slang treats as 16-bit types, and half, int16_t and uint16_t. "
-         "Matches HLSL compilers that do not enable native 16-bit types."},
+         "Matches HLSL compilers that do not enable native 16-bit types: reflection lays these "
+         "types out at 32 bits, and half literals keep 32-bit precision."},
         {OptionKind::WGSLMinify,
          "-wgsl-minify",
          nullptr,
@@ -1300,6 +1301,13 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Enable additional backwards-compatibility features for legacy HLSL inputs. See the "
          "user guide's HLSL backwards compatibility section for the supported behavior."},
+        {OptionKind::WGSLHalfAlias,
+         "-wgsl-half-alias",
+         "-wgsl-half-alias <name>",
+         "With -min-precision-as-32bit, keep half and the minimum-precision float types 16-bit "
+         "in emitted WGSL, written as <name>, and declare `alias <name> = f32;`. A runtime can "
+         "change the alias to f16 (adding `enable f16;`) on devices with the shader-f16 feature. "
+         "Buffers, textures and entry-point inputs and outputs stay 32-bit."},
         {OptionKind::InlineAllFunctions,
          "-inline-all-functions",
          nullptr,
@@ -4816,6 +4824,13 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
                 CommandLineArg targetTriple;
                 SLANG_RETURN_ON_FAIL(m_reader.expectArg(targetTriple));
                 linkage->m_optionSet.set(CompilerOptionName::LLVMTargetTriple, targetTriple.value);
+                break;
+            }
+        case OptionKind::WGSLHalfAlias:
+            {
+                CommandLineArg aliasName;
+                SLANG_RETURN_ON_FAIL(m_reader.expectArg(aliasName));
+                linkage->m_optionSet.set(CompilerOptionName::WGSLHalfAlias, aliasName.value);
                 break;
             }
         case OptionKind::LLVMCPU:

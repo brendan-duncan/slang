@@ -1,5 +1,5 @@
 // Float RWTexture stores emit vec4<f32>, never vec4<f16>, with and without -min-precision-as-32bit.
-// A half texture is only accepted with the option (WGSL storage textures are f32/i32/u32), where it stores vec4<f32>.
+// WGSL storage textures are f32/i32/u32, so a half texture stores its value as vec4<f32>.
 //TEST:SIMPLE(filecheck=FLOAT): -target wgsl -stage compute -entry floatMain
 //TEST:SIMPLE(filecheck=FLOAT): -target wgsl -min-precision-as-32bit -stage compute -entry floatMain
 //TEST:SIMPLE(filecheck=HALF32): -target wgsl -min-precision-as-32bit -stage compute -entry halfMain

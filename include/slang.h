@@ -1392,6 +1392,13 @@ typedef uint32_t SlangSizeT;
         // duplicating code for functions with many call sites. Experimental, size-oriented.
         InlineAllFunctions = 168,
 
+        // `string`: With `MinPrecisionAs32Bit`, keep `half` (and so the minimum-precision float
+        // types) as a 16-bit type in WGSL code, printed as this alias name. The WGSL declares
+        // `alias <name> = f32;`, which a runtime can change to `f16` (adding `enable f16;`) on a
+        // device with the `shader-f16` feature. Storage (buffers, textures, entry-point inputs
+        // and outputs) stays 32-bit, so both forms use the same layouts.
+        WGSLHalfAlias = 169,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,

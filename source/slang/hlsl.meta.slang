@@ -1350,12 +1350,14 @@ _Texture<T,Shape,isArray,isMS,sampleCount,access,1,isCombined,format> __metal_as
 __generic<T:ITexelElement, Shape: __ITextureShape, let isArray:int, let isMS:int, let sampleCount:int, let access:int, let isShadow:int, let isCombined:int, let format:int>
 void __wgsl_check_texture_type()
 {
-    // Texel element type checks
+    // Texel element type checks. A `half` texture is emitted as an `f32` texture, and what is
+    // read from or written to it is converted.
     static_assert(
         T is float || T is vector<float,2> || T is vector<float,3> || T is vector<float,4> ||
+        T is half  || T is vector<half, 2> || T is vector<half, 3> || T is vector<half, 4> ||
         T is int   || T is vector<int,  2> || T is vector<int,  3> || T is vector<int,  4> ||
         T is uint  || T is vector<uint, 2> || T is vector<uint, 3> || T is vector<uint, 4>
-        , "WGSL supports only f32/i32/u32 type textures");
+        , "WGSL supports only f32/f16/i32/u32 type textures");
     static_assert(isShadow == 0 || T is float
         , "WGSL depth textures must be scalar f32");
 
@@ -1415,7 +1417,7 @@ void __wgsl_check_texture_type_texel_offset()
 __generic<T:ITexelElement>
 void __wgsl_check_sample_texture()
 {
-    static_assert(T.Element is float,
+    static_assert(T.Element is float || T.Element is half,
         "WGSL can only sample (Sample, SampleLevel, SampleGrad, SampleBias) a float texture: use Load to read an integer texture");
 }
 
@@ -6086,7 +6088,8 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
                 || Shape.flavor == $(SLANG_TEXTURE_3D)
                 , "WGSL does not support textureStore for Cube textures.");
 
-            // WGSL requires the value type to be always `vec4`
+            // WGSL requires the value type to be always `vec4`. A `half` texture is an `f32` texture
+            // in WGSL (WGSL has no f16 texel types), so a `half` value is converted to `f32`.
             if (isArray == 1)
             {
                 if (T is int32_t   || T is int16_t  || T is int8_t)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<i32>($V2)";
@@ -6095,12 +6098,13 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
                 if (T is uint32_t  || T is uint16_t || T is uint8_t) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 0, 0, 1))";
                 if (T is uint32_t2 || T is uint16_t2 || T is uint8_t2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 0, 1))";
                 if (T is uint32_t3 || T is uint16_t3 || T is uint8_t3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<u32>($2, 1))";
-                if (T is half)   __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 0, 1))";
-                if (T is half2)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 0, 1))";
-                if (T is half3)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f16>($2, 1))";
+                if (T is half)   __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>(f32($2), 0, 0, 1))";
+                if (T is half2)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>(vec2<f32>($2), 0, 1))";
+                if (T is half3)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>(vec3<f32>($2), 1))";
                 if (T is float)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 0, 1))";
                 if (T is float2) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 0, 1))";
                 if (T is float3) __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2, 1))";
+                if (T is half4)  __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), vec4<f32>($2))";
                 __intrinsic_asm "textureStore($0, ($1).xy, i32(($1).z), $2)";
             }
             if (T is int32_t   || T is int16_t  || T is int8_t)  __intrinsic_asm "textureStore($0, $1, vec4<i32>($2, 0, 0, 1))";
@@ -6109,12 +6113,13 @@ extension _Texture<T,Shape,isArray,0,sampleCount,$(access),isShadow, 0,format>
             if (T is uint32_t  || T is uint16_t || T is uint8_t) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 0, 0, 1))";
             if (T is uint32_t2 || T is uint16_t2 || T is uint8_t2) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 0, 1))";
             if (T is uint32_t3 || T is uint16_t3 || T is uint8_t3) __intrinsic_asm "textureStore($0, $1, vec4<u32>($2, 1))";
-            if (T is half)   __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 0, 1))";
-            if (T is half2)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 0, 1))";
-            if (T is half3)  __intrinsic_asm "textureStore($0, $1, vec4<f16>($2, 1))";
+            if (T is half)   __intrinsic_asm "textureStore($0, $1, vec4<f32>(f32($2), 0, 0, 1))";
+            if (T is half2)  __intrinsic_asm "textureStore($0, $1, vec4<f32>(vec2<f32>($2), 0, 1))";
+            if (T is half3)  __intrinsic_asm "textureStore($0, $1, vec4<f32>(vec3<f32>($2), 1))";
             if (T is float)  __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 0, 1))";
             if (T is float2) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 0, 1))";
             if (T is float3) __intrinsic_asm "textureStore($0, $1, vec4<f32>($2, 1))";
+            if (T is half4)  __intrinsic_asm "textureStore($0, $1, vec4<f32>($2))";
             __intrinsic_asm "textureStore($0, $1, $2)";
         }
     }
@@ -10561,6 +10566,8 @@ T dd$(xOrY)(T p)
     case spirv:
         return spirv_asm {OpDPd$(xOrY) $$T result $p};
     case wgsl:
+        if (T is half)
+            return __realCast<T>(dd$(xOrY)(__realCast<float>(p)));
         __intrinsic_asm "dpd$(xOrY)";
     }
 }
@@ -10584,6 +10591,8 @@ vector<T, N> dd$(xOrY)(vector<T, N> p)
     case spirv:
         return spirv_asm {OpDPd$(xOrY) $$vector<T, N> result $p};
     case wgsl:
+        if (T is half)
+            return vector<T, N>(dd$(xOrY)(vector<float, N>(p)));
         __intrinsic_asm "dpd$(xOrY)";
     }
 }
@@ -10621,7 +10630,9 @@ T dd$(xOrY)_coarse(T p)
     case glsl: __intrinsic_asm "dFd$(xOrY)Coarse";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$T = OpDPd$(xOrY)Coarse $p};
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return __realCast<T>(dd$(xOrY)_coarse(__realCast<float>(p)));
         __intrinsic_asm "dpd$(xOrY)Coarse";
     }
 }
@@ -10639,7 +10650,9 @@ vector<T, N> dd$(xOrY)_coarse(vector<T, N> p)
     case glsl: __intrinsic_asm "dFd$(xOrY)Coarse";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$vector<T,N> = OpDPd$(xOrY)Coarse $p};
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return vector<T, N>(dd$(xOrY)_coarse(vector<float, N>(p)));
         __intrinsic_asm "dpd$(xOrY)Coarse";
     }
 }
@@ -10677,7 +10690,9 @@ T dd$(xOrY)_fine(T p)
     case glsl: __intrinsic_asm "dFd$(xOrY)Fine";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$T = OpDPd$(xOrY)Fine $p};
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return __realCast<T>(dd$(xOrY)_fine(__realCast<float>(p)));
         __intrinsic_asm "dpd$(xOrY)Fine";
     }
 }
@@ -10695,7 +10710,9 @@ vector<T, N> dd$(xOrY)_fine(vector<T, N> p)
     case glsl: __intrinsic_asm "dFd$(xOrY)Fine";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$vector<T,N> = OpDPd$(xOrY)Fine $p};
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return vector<T, N>(dd$(xOrY)_fine(vector<float, N>(p)));
         __intrinsic_asm "dpd$(xOrY)Fine";
     }
 }
@@ -11873,7 +11890,7 @@ float16_t f32tof16_(float value)
     case spirv: return spirv_asm {
         OpFConvert $$float16_t result $value
     };
-    case wgsl: __intrinsic_asm "f16($0)";
+    case wgsl: __intrinsic_asm "$TR($0)";
     case llvm: __intrinsic_asm "%result = fptrunc $0 to $TR";
     }
 }
@@ -12595,6 +12612,8 @@ T fwidth(T p)
             OpFwidth $$T result $p;
         };
     case wgsl:
+        if (T is half)
+            return __realCast<T>(fwidth(__realCast<float>(p)));
         __intrinsic_asm "fwidth($0)";
     }
 }
@@ -12619,6 +12638,8 @@ vector<T, N> fwidth(vector<T, N> x)
             OpFwidth $$vector<T, N> result $x;
         };
     case wgsl:
+        if (T is half)
+            return vector<T, N>(fwidth(vector<float, N>(x)));
         __intrinsic_asm "fwidth($0)";
     }
 }
@@ -12656,7 +12677,9 @@ T fwidth_coarse(T p)
     case glsl:
         __intrinsic_asm "fwidthCoarse($0)";
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return __realCast<T>(fwidth_coarse(__realCast<float>(p)));
         __intrinsic_asm "fwidthCoarse($0)";
     case spirv:
         return spirv_asm
@@ -12680,7 +12703,9 @@ vector<T, N> fwidth_coarse(vector<T, N> x)
     case glsl:
         __intrinsic_asm "fwidthCoarse($0)";
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return vector<T, N>(fwidth_coarse(vector<float, N>(x)));
         __intrinsic_asm "fwidthCoarse($0)";
     case spirv:
         return spirv_asm
@@ -12724,7 +12749,9 @@ T fwidth_fine(T p)
     case glsl:
         __intrinsic_asm "fwidthFine($0)";
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return __realCast<T>(fwidth_fine(__realCast<float>(p)));
         __intrinsic_asm "fwidthFine($0)";
     case spirv:
         return spirv_asm
@@ -12748,7 +12775,9 @@ vector<T, N> fwidth_fine(vector<T, N> x)
     case glsl:
         __intrinsic_asm "fwidthFine($0)";
     case wgsl:
-        static_assert(T is float, "WGSL derivative built-ins take only f32 values");
+        static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
+        if (T is half)
+            return vector<T, N>(fwidth_fine(vector<float, N>(x)));
         __intrinsic_asm "fwidthFine($0)";
     case spirv:
         return spirv_asm
