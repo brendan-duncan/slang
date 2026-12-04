@@ -21,6 +21,8 @@ struct IRSimplificationOptions
     bool minimalOptimization = false;
     bool removeRedundancy = false;
     bool hoistLoopInvariantInsts = false;
+    // Split local struct vars into per-field vars before SSA construction (see splitStructVars).
+    bool splitStructVars = false;
 
     static IRSimplificationOptions getDefault(TargetProgram* targetProgram);
 
