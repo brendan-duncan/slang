@@ -77,8 +77,10 @@ void computeMain(uint tid : SV_GroupIndex)
 // CPP: if(((&[[RET]])->data_0[int(0)]) == 30.0f)
 // CPP: passed_0 = ((&[[RET]])->data_0[int(1)]) == 70.0f;
 
-// WGSL: var [[RET:_S[0-9]+]] : Vec_0;
+// WGSL splits the `Vec` locals into their fields (splitStructVars), so the returned data is
+// the split `data` array, written in the loop and read after it.
 // WGSL: loop
-// WGSL: [[RET]].data_0 = output_0.data_0;
-// WGSL: if(([[RET]].data_0[i32(0)]) == 30.0f)
-// WGSL: passed_0 = ([[RET]].data_0[i32(1)]) == 70.0f;
+// WGSL: [[DATA:[A-Za-z_0-9]+]][i32(0)] = 30.0f;
+// WGSL: [[DATA]][i32(1)] = 70.0f;
+// WGSL: if(([[DATA]][i32(0)]) == 30.0f)
+// WGSL: passed_0 = ([[DATA]][i32(1)]) == 70.0f;

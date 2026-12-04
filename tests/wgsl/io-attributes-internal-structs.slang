@@ -1,6 +1,6 @@
 // @location/@interpolate appear only on fields of the entry-point input/output structs, not on
 // internal structs that reuse the same semantics.
-//TEST:SIMPLE(filecheck=WGSL): -target wgsl -stage vertex -entry vert
+//TEST:SIMPLE(filecheck=WGSL): -target wgsl -stage vertex -entry vert -minimum-slang-optimization
 //TEST:SIMPLE(filecheck=TINT): -target wgsl-spirv-asm -stage vertex -entry vert
 
 // TINT: OpEntryPoint

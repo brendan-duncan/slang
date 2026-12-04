@@ -386,7 +386,8 @@ struct GlobalInstLegalizationInliningContext : public GlobalInstInliningContextG
 // a member-wise synthesized constructor. The caller replaces the call.
 //
 // A member-wise constructor makes a temporary, stores each argument into its field,
-// and returns the temporary. This is the same as `makeStruct` of the arguments. The
+// and returns the temporary, or (once its temporary was split into fields and promoted)
+// returns `makeStruct` of its parameters. Either is the same as `makeStruct` of the arguments. The
 // function checks the constructor body, because the `synthesizedConstructor`
 // decoration is not enough: the constructor of a derived struct also calls the base
 // constructor, for example. Any other shape returns nullptr.
@@ -445,6 +446,7 @@ static IRInst* tryBuildMakeStructFromSynthesizedConstructorCall(
     // Record the value stored into each field. Return nullptr on any other shape.
     IRVar* localVar = nullptr;
     IRInst* loadedResult = nullptr;
+    IRInst* madeResult = nullptr;
     Dictionary<IRInst*, IRInst*> fieldKeyToValue;
     HashSet<IRInst*> consumedParams;
     for (auto inst = block->getFirstOrdinaryInst(); inst; inst = inst->getNextInst())
@@ -496,10 +498,36 @@ static IRInst* tryBuildMakeStructFromSynthesizedConstructorCall(
                 return nullptr;
             loadedResult = inst;
             break;
+        case kIROp_MakeStruct:
+            {
+                // After `splitStructVars` and SSA construction the body is
+                // `return makeStruct(a, b, ...)`, with no temporary.
+                if (madeResult || localVar || inst->getDataType() != structType)
+                    return nullptr;
+                UInt operandIndex = 0;
+                for (auto field : structType->getFields())
+                {
+                    if (operandIndex >= inst->getOperandCount())
+                        return nullptr;
+                    auto operand = inst->getOperand(operandIndex++);
+                    IRInst* arg = nullptr;
+                    if (!paramToArg.tryGetValue(operand, arg) || consumedParams.contains(operand))
+                        return nullptr; // Each field must be set from its own parameter.
+                    consumedParams.add(operand);
+                    fieldKeyToValue[field->getKey()] = arg;
+                }
+                if (operandIndex != inst->getOperandCount())
+                    return nullptr;
+                madeResult = inst;
+                break;
+            }
         case kIROp_Return:
-            if (as<IRReturn>(inst)->getVal() != loadedResult)
-                return nullptr;
-            break;
+            {
+                auto returned = as<IRReturn>(inst)->getVal();
+                if (!returned || (returned != loadedResult && returned != madeResult))
+                    return nullptr;
+                break;
+            }
         default:
             return nullptr; // Any other instruction.
         }

@@ -10,6 +10,7 @@
 #include "slang-ir-remove-unused-generic-param.h"
 #include "slang-ir-sccp.h"
 #include "slang-ir-simplify-cfg.h"
+#include "slang-ir-split-struct-vars.h"
 #include "slang-ir-ssa.h"
 #include "slang/ir/slang-ir-util.h"
 #include "slang/ir/slang-ir.h"
@@ -65,11 +66,23 @@ static void markAffectedCodeDirty(
             for (auto p = user; p != userTopLevel; p = p->getParent())
             {
                 if (as<IRDecoration>(p))
+                {
                     add(userTopLevel);
                     break;
+                }
             }
         }
     }
+}
+
+// Splitting struct vars lets a field stored before a branch be known after it, so dead code that
+// tests such a field is removed. It is limited to WGSL for now: a resource used only in that dead
+// code stays bound in WGSL, and an application that binds what DXC's output uses (Unity's
+// WebGPU backend) then has an unset binding. On other targets it only changes the emitted code.
+static bool shouldSplitStructVars(TargetProgram* targetProgram, bool minimalOptimization)
+{
+    return !minimalOptimization && targetProgram &&
+           isWGPUTarget(targetProgram->getTargetReq());
 }
 
 IRSimplificationOptions IRSimplificationOptions::getDefault(TargetProgram* targetProgram)
@@ -86,6 +99,7 @@ IRSimplificationOptions IRSimplificationOptions::getDefault(TargetProgram* targe
         result.deadCodeElimOptions.keepGlobalParamsAlive =
             targetProgram->getOptionSet().getBoolOption(CompilerOptionName::PreserveParameters);
     result.deadCodeElimOptions.useFastAnalysis = result.minimalOptimization;
+    result.splitStructVars = shouldSplitStructVars(targetProgram, result.minimalOptimization);
     return result;
 }
 
@@ -100,6 +114,7 @@ IRSimplificationOptions IRSimplificationOptions::getFast(TargetProgram* targetPr
         result.deadCodeElimOptions.keepGlobalParamsAlive =
             targetProgram->getOptionSet().getBoolOption(CompilerOptionName::PreserveParameters);
     result.deadCodeElimOptions.useFastAnalysis = result.minimalOptimization;
+    result.splitStructVars = shouldSplitStructVars(targetProgram, result.minimalOptimization);
     return result;
 }
 
@@ -215,7 +230,13 @@ void simplifyIR(
                 //
                 eliminateDeadCode(func, options.deadCodeElimOptions);
                 if (funcIterationCount == 0)
+                {
+                    // Struct vars written one field at a time cannot be promoted whole; split
+                    // them so that each field can be.
+                    if (options.splitStructVars)
+                        funcChanged |= splitStructVars(func);
                     funcChanged |= constructSSA(func);
+                }
                 changed |= funcChanged;
                 funcEverChanged |= funcChanged;
                 funcIterationCount++;
@@ -314,6 +335,8 @@ void simplifyFunc(
         // here.
         eliminateDeadCode(func, options.deadCodeElimOptions);
 
+        if (options.splitStructVars)
+            changed |= splitStructVars(func);
         changed |= constructSSA(func);
 
         iterationCounter++;
