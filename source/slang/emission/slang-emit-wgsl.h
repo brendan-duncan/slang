@@ -99,6 +99,13 @@ private:
 
     bool m_f16ExtensionEnabled = false;
 
+    // With `-wgsl-half-alias`, the name `half` is written as, and whether it was written.
+    String m_halfAlias;
+    bool m_halfAliasUsed = false;
+
+    /// Write `half`: the alias name with `-wgsl-half-alias`, else `f16` (enabling the extension).
+    void emitHalfTypeName();
+
     // Set when a push-constant buffer is emitted as `var<immediate>`.
     bool m_requiresImmediateAddressSpace = false;
 

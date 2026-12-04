@@ -2036,8 +2036,13 @@ Result linkAndOptimizeIR(
 
     // Compile minimum-precision (and other 16-bit) types at 32 bits. Runs before specialization
     // so that no 16-bit type survives into later, target-specific legalization.
+    // With `-wgsl-half-alias`, `half` stays 16-bit in WGSL code (see `WGSLHalfAlias`).
     if (targetRequest->getOptionSet().getBoolOption(CompilerOptionName::MinPrecisionAs32Bit))
-        SLANG_PASS(lowerMinPrecisionTypes);
+    {
+        bool lowerHalf = !isWGPUTarget(targetRequest) ||
+                         !targetRequest->getOptionSet().hasOption(CompilerOptionName::WGSLHalfAlias);
+        SLANG_PASS(lowerMinPrecisionTypes, lowerHalf);
+    }
 
     IRSimplificationOptions defaultIRSimplificationOptions =
         IRSimplificationOptions::getDefault(targetProgram);

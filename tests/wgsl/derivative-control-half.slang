@@ -1,26 +1,28 @@
-// WGSL's dpdxFine/dpdyFine/dpdxCoarse/dpdyCoarse and fwidthFine/fwidthCoarse take only f32 and
-// vecN<f32>. A half argument is reported at compile time instead of emitting WGSL that Tint rejects.
-//TEST:SIMPLE(filecheck=HALF,exit-code=2): -target wgsl -entry fragHalf -stage fragment
-//TEST:SIMPLE(filecheck=HALF2,exit-code=2): -target wgsl -entry fragHalf2 -stage fragment
+// WGSL's derivative built-ins (dpdx, dpdy, fwidth and their Fine and Coarse forms) take only f32 and
+// vecN<f32>. A half argument is converted to f32, and the result back to f16. Every f16 value is
+// exactly representable as an f32, so only the result is rounded.
+//TEST:SIMPLE(filecheck=CHECK): -target wgsl -entry fragHalf -stage fragment
 
-// A generic wrapper called with float compiles with no diagnostic.
-//TEST:SIMPLE(diag=GEN,exit-code=0): -target wgsl -entry fragGeneric -stage fragment
+// A generic wrapper called with float compiles to the built-in directly.
+//TEST:SIMPLE(filecheck=GEN): -target wgsl -entry fragGeneric -stage fragment
 
-// HALF: WGSL derivative built-ins take only f32 values
 [shader("fragment")]
 float4 fragHalf(float4 position : SV_Position) : SV_Target
 {
     half h = half(position.x);
-    return float4(float(ddx_fine(h)), 0, 0, 1);
+    half2 h2 = half2(position.xy);
+    half a = ddx(h) + ddy_fine(h) + fwidth(h);
+    half2 b = ddx_coarse(h2) + fwidth_coarse(h2) + fwidth_fine(h2);
+    return float4(float(a), float2(b), 1);
 }
 
-// HALF2: WGSL derivative built-ins take only f32 values
-[shader("fragment")]
-float4 fragHalf2(float4 position : SV_Position) : SV_Target
-{
-    half2 h = half2(position.xy);
-    return float4(float2(fwidth_coarse(h)), 0, 1);
-}
+// CHECK: enable f16;
+// CHECK-DAG: dpdx({{\(*}}f32(
+// CHECK-DAG: dpdyFine({{\(*}}f32(
+// CHECK-DAG: fwidth({{\(*}}f32(
+// CHECK-DAG: dpdxCoarse({{\(*}}vec2<f32>(
+// CHECK-DAG: fwidthCoarse({{\(*}}vec2<f32>(
+// CHECK-DAG: fwidthFine({{\(*}}vec2<f32>(
 
 T fineX<T : __BuiltinFloatingPointType>(T v)
 {
@@ -32,3 +34,6 @@ float4 fragGeneric(float4 position : SV_Position) : SV_Target
 {
     return float4(fineX(position.x), 0, 0, 1);
 }
+
+// GEN: dpdxFine(
+// GEN-NOT: f32(

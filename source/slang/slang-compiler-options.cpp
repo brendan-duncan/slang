@@ -275,6 +275,7 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::LLVMTargetTriple:
         case CompilerOptionName::LLVMCPU:
         case CompilerOptionName::LLVMFeatures:
+        case CompilerOptionName::WGSLHalfAlias:
             for (auto v : option.value)
             {
                 sb << " " << name << " " << v.stringValue;

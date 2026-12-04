@@ -58,9 +58,23 @@ WGSLSourceEmitter::WGSLSourceEmitter(const Desc& desc)
     m_minifyNames = desc.codeGenContext &&
                     desc.codeGenContext->getTargetReq()->getOptionSet().getBoolOption(
                         CompilerOptionName::WGSLMinify);
+    if (desc.codeGenContext)
+    {
+        auto& optionSet = desc.codeGenContext->getTargetReq()->getOptionSet();
+        if (optionSet.getBoolOption(CompilerOptionName::MinPrecisionAs32Bit))
+            m_halfAlias = optionSet.getStringOption(CompilerOptionName::WGSLHalfAlias);
+    }
     m_extensionTracker =
         dynamicCast<ShaderExtensionTracker>(desc.codeGenContext->getExtensionTracker());
     SLANG_ASSERT(m_extensionTracker);
+}
+
+// Whether `type` is `half` or a vector of `half`.
+static bool isHalfBasedType(IRType* type)
+{
+    if (auto vectorType = as<IRVectorType>(type))
+        type = vectorType->getElementType();
+    return as<IRHalfType>(type) != nullptr;
 }
 
 void WGSLSourceEmitter::emitTempModifiers(IRInst* temp)
@@ -741,8 +755,7 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
         SLANG_UNEXPECTED("8 bit integer type emitted");
         break;
     case kIROp_HalfType:
-        m_f16ExtensionEnabled = true;
-        m_writer->emit("f16");
+        emitHalfTypeName();
         break;
     case kIROp_BoolType:
         m_writer->emit("bool");
@@ -916,10 +929,19 @@ void WGSLSourceEmitter::emitSimpleTypeImpl(IRType* type)
                     m_writer->emit(", write");
                     break;
                 default:
-                    if (auto vecElemType = as<IRVectorType>(elemType))
-                        emitSimpleType(vecElemType->getElementType());
-                    else
-                        emitType(elemType);
+                    {
+                        // WGSL has no f16 textures. A `half` texture is an `f32` one, and
+                        // `emitIntrinsicCallExprImpl` converts what is read from it.
+                        IRType* scalarElemType = elemType;
+                        if (auto vecElemType = as<IRVectorType>(elemType))
+                            scalarElemType = vecElemType->getElementType();
+                        if (as<IRHalfType>(scalarElemType))
+                            m_writer->emit("f32");
+                        else if (scalarElemType != elemType)
+                            emitSimpleType(scalarElemType);
+                        else
+                            emitType(elemType);
+                    }
                     break;
                 }
 
@@ -1385,9 +1407,21 @@ void WGSLSourceEmitter::emitSimpleValueImpl(IRInst* inst)
 
                 case BaseType::Half:
                     {
-                        m_writer->emit(litInst->value.floatVal);
-                        m_writer->emit("h");
-                        m_f16ExtensionEnabled = true;
+                        if (m_halfAlias.getLength())
+                        {
+                            // A suffix would fix the type to f16; a conversion of an abstract
+                            // float literal is valid for either type of the alias.
+                            emitHalfTypeName();
+                            m_writer->emit("(");
+                            m_writer->emit(litInst->value.floatVal);
+                            m_writer->emit(")");
+                        }
+                        else
+                        {
+                            m_writer->emit(litInst->value.floatVal);
+                            m_writer->emit("h");
+                            m_f16ExtensionEnabled = true;
+                        }
                     }
                     break;
 
@@ -2235,6 +2269,18 @@ void WGSLSourceEmitter::emitVectorTypeNameImpl(IRType* elementType, IRIntegerVal
     }
 }
 
+void WGSLSourceEmitter::emitHalfTypeName()
+{
+    if (m_halfAlias.getLength())
+    {
+        m_halfAliasUsed = true;
+        m_writer->emit(m_halfAlias);
+        return;
+    }
+    m_f16ExtensionEnabled = true;
+    m_writer->emit("f16");
+}
+
 void WGSLSourceEmitter::emitFrontMatterImpl(TargetRequest* /* targetReq */)
 {
     if (m_f16ExtensionEnabled)
@@ -2251,6 +2297,15 @@ void WGSLSourceEmitter::emitFrontMatterImpl(TargetRequest* /* targetReq */)
     {
         m_writer->emit("requires immediate_address_space;\n");
     }
+
+    // The declaration a runtime rewrites to `f16`; it comes after every directive, so `enable f16;`
+    // can be added in front of the module.
+    if (m_halfAliasUsed)
+    {
+        m_writer->emit("alias ");
+        m_writer->emit(m_halfAlias);
+        m_writer->emit(" = f32;\n\n");
+    }
 }
 
 void WGSLSourceEmitter::emitIntrinsicCallExprImpl(
@@ -2263,6 +2318,27 @@ void WGSLSourceEmitter::emitIntrinsicCallExprImpl(
     if (intrinsicDefinition.startsWith("f16"))
     {
         m_f16ExtensionEnabled = true;
+    }
+
+    // A `half` texture is emitted as an `f32` texture (see `emitSimpleTypeImpl`), so a texel read
+    // from it is f32 and is converted to the `half` type the call has.
+    if (isHalfBasedType(inst->getDataType()))
+    {
+        for (UInt i = 0; i < inst->getArgCount(); i++)
+        {
+            auto textureType = as<IRTextureTypeBase>(inst->getArg(i)->getDataType());
+            if (!textureType || !isHalfBasedType(textureType->getElementType()))
+                continue;
+            emitType(inst->getDataType());
+            m_writer->emit("(");
+            CLikeSourceEmitter::emitIntrinsicCallExprImpl(
+                inst,
+                intrinsicDefinition,
+                intrinsicInst,
+                getInfo(EmitOp::General));
+            m_writer->emit(")");
+            return;
+        }
     }
 
     CLikeSourceEmitter::emitIntrinsicCallExprImpl(
