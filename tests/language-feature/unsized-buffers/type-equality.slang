@@ -61,8 +61,8 @@ void computeMain()
 // NATIVE-DAG: return 0U;
 // NATIVE-DAG: return 1U;
 // NATIVE: computeMain
-// WGSL-DAG: return u32(0);
-// WGSL-DAG: return u32(1);
+// WGSL-DAG: return 0u;
+// WGSL-DAG: return 1u;
 // WGSL: fn computeMain
 // SPIRV: OpEntryPoint GLCompute
 // RESULT: 0

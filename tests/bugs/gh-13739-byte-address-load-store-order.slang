@@ -46,11 +46,11 @@ void computeMain(uint3 tid: SV_DispatchThreadID)
 
 // WGSL-LABEL: fn computeMain
 // WGSL: [[V:[A-Za-z0-9_]+]] : u32 = rw_0[
-// WGSL: rw_0[{{.*}}] = u32(100);
-// WGSL: outputBuffer_0[i32(0)] = [[V]];
-// WGSL: [[C:[A-Za-z0-9_]+]] : u32 = rw_0[(base_0 + u32(16) + u32(12))/4];
-// WGSL: rw_0[{{.*}}] = u32(200);
-// WGSL: outputBuffer_0[i32(2)] = [[C]];
+// WGSL: rw_0[{{.*}}] = 100u;
+// WGSL: outputBuffer_0[0i] = [[V]];
+// WGSL: [[C:[A-Za-z0-9_]+]] : u32 = rw_0[(base_0 + 16u + 12u)/4];
+// WGSL: rw_0[{{.*}}] = 200u;
+// WGSL: outputBuffer_0[2i] = [[C]];
 
 // METAL-LABEL: void computeMain
 // METAL: uint [[V:[A-Za-z0-9_]+]] = as_type<uint>(rw_1[

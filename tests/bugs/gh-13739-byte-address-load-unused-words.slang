@@ -50,11 +50,11 @@ void computeMain(uint3 tid: SV_DispatchThreadID)
 
 // WGSL-LABEL: fn computeMain
 // WGSL-NOT: pool_0[
-// WGSL: pool_0[(base_0 + u32(16) + u32(4))/4]
+// WGSL: pool_0[(base_0 + 16u + 4u)/4]
 // WGSL-NOT: pool_0[
-// WGSL: pool_0[(base_0 + u32(68) + u32(44))/4]
+// WGSL: pool_0[(base_0 + 68u + 44u)/4]
 // WGSL-NOT: pool_0[
-// WGSL: pool_0[(base_0 + u32(156) + u32(28))/4]
+// WGSL: pool_0[(base_0 + 156u + 28u)/4]
 // WGSL-NOT: pool_0[
 
 // METAL-LABEL: void computeMain

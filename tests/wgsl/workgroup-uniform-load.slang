@@ -11,7 +11,7 @@ groupshared uint sharedVal;
 // Expect sharedVal to be passed by reference.
 //
 // CHECK: fn computeMain({{.*}}({{.*}})
-// CHECK: {{.*}}workgroupUniformLoad(&((sharedVal_{{[a-zA-Z0-9_]*}}))){{.*}};
+// CHECK: {{.*}}workgroupUniformLoad(&(sharedVal_{{[a-zA-Z0-9_]*}})){{.*}};
 // CHECK: }
 
 

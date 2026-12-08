@@ -38,5 +38,5 @@ void computeMain(uint3 id: SV_DispatchThreadID)
 // CHECK: fn store
 // CHECK-NOT: texture_storage
 // CHECK: {
-// CHECK: textureStore((gA
-// CHECK: textureStore((gB
+// CHECK: textureStore(gA
+// CHECK: textureStore(gB

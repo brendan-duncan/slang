@@ -78,6 +78,9 @@ public:
     /// Get the associated source map. If source map tracking is not required, can return nullptr.
     IBoxValue<SourceMap>* getSourceMap() const { return m_sourceMap; }
 
+    /// Set the number of spaces per indentation level (0 to 16, default 4).
+    void setIndentWidth(Int width) { m_indentWidth = width < 0 ? 0 : (width > 16 ? 16 : width); }
+
     /// Ctor
     SourceWriter(
         SourceManager* sourceManager,
@@ -134,6 +137,9 @@ protected:
 
     // How far are we indented?
     Int m_indentLevel = 0;
+
+    // Spaces per indentation level.
+    Int m_indentWidth = 4;
 
     SourceManager* m_sourceManager = nullptr;
 

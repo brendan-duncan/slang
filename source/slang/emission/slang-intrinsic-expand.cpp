@@ -22,6 +22,59 @@ namespace Slang
 // diagnostic can be issued instead. A grep of the meta modules confirms these are
 // the only `__intrinsic_asm` strings matching these patterns, so there are no
 // legitimate definitions to misflag.
+// True if `text` is a single call, `name(...)` or `name<...>(...)`, whose first `(` is closed by
+// the final character: the expansion then binds as tightly as a postfix expression.
+static bool _isCallShapedIntrinsic(const UnownedStringSlice& text)
+{
+    const char* cursor = text.begin();
+    const char* end = text.end();
+    if (cursor == end || !(CharUtil::isAlpha(*cursor) || *cursor == '_'))
+        return false;
+    while (cursor < end && (CharUtil::isAlphaOrDigit(*cursor) || *cursor == '_'))
+        cursor++;
+    if (cursor < end && *cursor == '<')
+    {
+        int angle = 0;
+        for (; cursor < end; cursor++)
+        {
+            if (*cursor == '<')
+                angle++;
+            else if (*cursor == '>' && --angle == 0)
+                break;
+            else if (*cursor == '(' || *cursor == ')')
+                return false;
+        }
+        if (cursor == end)
+            return false;
+        cursor++;
+    }
+    if (cursor == end || *cursor != '(')
+        return false;
+    int depth = 0;
+    for (; cursor < end; cursor++)
+    {
+        if (*cursor == '(')
+            depth++;
+        else if (*cursor == ')' && --depth == 0)
+        {
+            // A trailing `$z` only appends a swizzle, which keeps postfix precedence.
+            auto rest = UnownedStringSlice(cursor + 1, end);
+            return rest.getLength() == 0 || rest == UnownedStringSlice("$z");
+        }
+    }
+    return false;
+}
+
+// A literal emitted with a leading '-' must stay parenthesized, or `-$0` could become `--1.0f`.
+static bool _isNegativeLiteral(IRInst* inst)
+{
+    if (auto floatLit = as<IRFloatLit>(inst))
+        return floatLit->getValue() < 0 || std::signbit(floatLit->getValue());
+    if (auto intLit = as<IRIntLit>(inst))
+        return intLit->getValue() < 0;
+    return false;
+}
+
 static bool _isUnsupportedIntrinsicPlaceholder(const UnownedStringSlice& intrinsicText)
 {
     return intrinsicText.startsWith(UnownedStringSlice("<invalid intrinsic")) ||
@@ -104,7 +157,10 @@ void IntrinsicExpandContext::emit(
     const auto returnType = inst->getDataType();
 
     // If it returns void -> then we don't need parenthesis
-    if (as<IRVoidType>(returnType) == nullptr)
+    // For WGSL, only parenthesize what may need it: a call-shaped expansion is already postfix.
+    m_omitRedundantParens = m_emitter->getTarget() == CodeGenTarget::WGSL;
+    if (as<IRVoidType>(returnType) == nullptr &&
+        !(m_omitRedundantParens && _isCallShapedIntrinsic(intrinsicText)))
     {
         m_writer->emit("(");
         m_openParenCount++;
@@ -374,9 +430,19 @@ const char* IntrinsicExpandContext::_emitSpecial(const char* cursor)
             argIndex += m_argIndexOffset;
             // Simple case: emit one of the direct arguments to the call
             SLANG_RELEASE_ASSERT((0 <= argIndex) && (argIndex < m_argCount));
-            m_writer->emit("(");
-            m_emitter->emitOperand(m_args[argIndex].get(), getInfo(EmitOp::General));
-            m_writer->emit(")");
+            IRInst* arg = m_args[argIndex].get();
+            if (m_omitRedundantParens && !_isNegativeLiteral(arg))
+            {
+                // Postfix precedence makes the emitter parenthesize anything that binds less
+                // tightly than an atom, so the result is safe in any template position.
+                m_emitter->emitOperand(arg, getInfo(EmitOp::Postfix));
+            }
+            else
+            {
+                m_writer->emit("(");
+                m_emitter->emitOperand(arg, getInfo(EmitOp::General));
+                m_writer->emit(")");
+            }
         }
         break;
 

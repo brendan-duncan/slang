@@ -66,14 +66,14 @@ void computeMain()
 
 // WGSL: var<storage, read> [[INPUT:inputBytes_[0-9]+]] : array<u32>;
 // WGSL: var<storage, read_write> [[BYTES:outputBytes_[0-9]+]] : array<u32>;
-// WGSL: [[INPUT]][(u32(4))/4];
-// WGSL-NEXT: {{.*}}[[INPUT]][(u32(8))/4];
-// WGSL-NEXT: {{.*}}[[INPUT]][(u32(4))/4];
-// WGSL-NEXT: {{.*}}[[INPUT]][(u32(8))/4];
-// WGSL: [[BYTES]][(u32(4))/4] =
-// WGSL-NEXT: [[BYTES]][(u32(8))/4] =
-// WGSL: [[BYTES]][(u32(0))/4];
-// WGSL-NEXT: {{.*}}[[BYTES]][(u32(12))/4];
+// WGSL: [[INPUT]][(4u)/4];
+// WGSL-NEXT: {{.*}}[[INPUT]][(8u)/4];
+// WGSL-NEXT: {{.*}}[[INPUT]][(4u)/4];
+// WGSL-NEXT: {{.*}}[[INPUT]][(8u)/4];
+// WGSL: [[BYTES]][(4u)/4] =
+// WGSL-NEXT: [[BYTES]][(8u)/4] =
+// WGSL: [[BYTES]][(0u)/4];
+// WGSL-NEXT: {{.*}}[[BYTES]][(12u)/4];
 
 // WGSL-SPIRV: OpEntryPoint GLCompute
 // WGSL-SPIRV: OpLoad

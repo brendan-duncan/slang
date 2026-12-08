@@ -19,9 +19,9 @@ static const float4 kVectors[2] = { float4(1.0, 2.0, 3.0, 4.0), float4(5.0, 6.0,
 // NOPRIVATE holds only a NOT check, so it scans the whole output.
 // NOPRIVATE-NOT: var<private>
 
-// WGSL-DAG: {{^}}const kTableA{{.*}} : array<f32, i32(8)> = array<f32, i32(8)>(
-// WGSL-DAG: {{^}}const kTableB{{.*}} : array<f32, i32(8)> = array<f32, i32(8)>(
-// WGSL-DAG: {{^}}const kVectors{{.*}} : array<vec4<f32>, i32(2)> = array<vec4<f32>, i32(2)>(
+// WGSL-DAG: {{^}}const kTableA{{.*}} : array<f32, 8i> = array<f32, 8i>(
+// WGSL-DAG: {{^}}const kTableB{{.*}} : array<f32, 8i> = array<f32, 8i>(
+// WGSL-DAG: {{^}}const kVectors{{.*}} : array<vec4<f32>, 2i> = array<vec4<f32>, 2i>(
 
 RWStructuredBuffer<float> outputBuffer;
 

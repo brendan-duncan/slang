@@ -25,22 +25,22 @@ struct V2F
 // CHECK: alias UnityHalf = f32;
 // CHECK-NOT: f16
 // CHECK: var _MainTex{{.*}} : texture_2d<f32>;
-// CHECK: @align(16) data{{.*}} : array<vec4<f32>, i32(3)>,
-// CHECK: @align(16) data{{.*}} : array<vec4<f32>, i32(2)>,
-// CHECK: @align(16) data{{.*}} : array<vec4<f32>, i32(3)>,
+// CHECK: @align(16) data{{.*}} : array<vec4<f32>, 3i>,
+// CHECK: @align(16) data{{.*}} : array<vec4<f32>, 2i>,
+// CHECK: @align(16) data{{.*}} : array<vec4<f32>, 3i>,
 // CHECK: _Tint{{.*}} : vec4<f32>
 // CHECK: _Mul{{.*}} : f32
 // CHECK: var<storage, read> _Buf{{.*}} : array<vec4<f32>>;
 // CHECK: fwidth({{\(*}}f32(
 // CHECK: @location(0) output{{.*}} : vec4<UnityHalf>
 // CHECK: @location(0) uv{{.*}} : vec2<UnityHalf>
-// CHECK-DAG: vec4<UnityHalf>((textureSample(
+// CHECK-DAG: vec4<UnityHalf>(textureSample(
 // CHECK-DAG: vec4<UnityHalf>(CB{{[A-Za-z_0-9]*}}._Tint
-// CHECK-DAG: vec4<UnityHalf>(CB{{[A-Za-z_0-9]*}}._Arr{{[A-Za-z_0-9]*}}.data{{[A-Za-z_0-9]*}}[i32(1)])
-// CHECK-DAG: UnityHalf(CB{{[A-Za-z_0-9]*}}.{{U?}}_Sc{{[A-Za-z_0-9]*}}.data{{[A-Za-z_0-9]*}}[i32(1)].x)
+// CHECK-DAG: vec4<UnityHalf>(CB{{[A-Za-z_0-9]*}}._Arr{{[A-Za-z_0-9]*}}.data{{[A-Za-z_0-9]*}}[1i])
+// CHECK-DAG: UnityHalf(CB{{[A-Za-z_0-9]*}}.{{U?}}_Sc{{[A-Za-z_0-9]*}}.data{{[A-Za-z_0-9]*}}[1i].x)
 // CHECK-DAG: UnityHalf(CB{{[A-Za-z_0-9]*}}._Mul
 // CHECK-DAG: mat3x3<UnityHalf>(UnityHalf(CB{{[A-Za-z_0-9]*}}._Rot
-// CHECK-DAG: vec4<UnityHalf>(_Buf{{[A-Za-z_0-9]*}}[i32(0)])
+// CHECK-DAG: vec4<UnityHalf>(_Buf{{[A-Za-z_0-9]*}}[0i])
 // CHECK-DAG: UnityHalf(0.5)
 
 // NOALIAS-NOT: UnityHalf

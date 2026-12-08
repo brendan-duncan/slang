@@ -17,10 +17,10 @@ float scaleBy(float s) { return s * 2.0; }
 float fromInt(int i) { return float(i); }
 
 // WGSL: struct _Array_std140_float4
-// WGSL: array<vec4<f32>, i32(4)>
+// WGSL: array<vec4<f32>, 4i>
 // WGSL: fn vertMain
-// WGSL: scaleBy{{.*}}(globalParams{{.*}}.uFloats{{.*}}.data{{.*}}[i32(1)].x)
-// WGSL: fromInt{{.*}}(globalParams{{.*}}.uInts{{.*}}.data{{.*}}[i32(2)].x)
+// WGSL: scaleBy{{.*}}(globalParams{{.*}}.uFloats{{.*}}.data{{.*}}[1i].x)
+// WGSL: fromInt{{.*}}(globalParams{{.*}}.uInts{{.*}}.data{{.*}}[2i].x)
 [shader("vertex")]
 float4 vertMain(float3 pos : POSITION) : SV_Position
 {
@@ -28,7 +28,7 @@ float4 vertMain(float3 pos : POSITION) : SV_Position
 }
 
 // WGSL_FRAG: fn fragMain
-// WGSL_FRAG: scaleBy{{.*}}(globalParams{{.*}}.uFloats{{.*}}.data{{.*}}[i32(3)].x)
+// WGSL_FRAG: scaleBy{{.*}}(globalParams{{.*}}.uFloats{{.*}}.data{{.*}}[3i].x)
 [shader("fragment")]
 float4 fragMain() : SV_Target
 {

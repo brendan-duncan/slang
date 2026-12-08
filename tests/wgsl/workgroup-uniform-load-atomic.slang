@@ -12,7 +12,7 @@ groupshared Atomic<uint> batchStart;
 
 // VK: OpAtomicLoad
 // WGSL: var<workgroup> batchStart_{{[0-9]+}} : atomic<u32>;
-// WGSL: : u32 = (workgroupUniformLoad(&((batchStart_{{[0-9]+}}))));
+// WGSL: : u32 = workgroupUniformLoad(&(batchStart_{{[0-9]+}}));
 [numthreads(64, 1, 1)]
 void computeMain(uint3 tid: SV_DispatchThreadID, uint gi: SV_GroupIndex)
 {

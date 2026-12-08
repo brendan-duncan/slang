@@ -33,27 +33,27 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
     // first and last element of each array, because an element's load may be folded into its
     // store. The `*_BAD` checks below catch the whole-array forms.
 
-    // WGSL: dst_{{[0-9]+}}[(u32(0))/4] = bitcast<u32>
-    // WGSL: dst_{{[0-9]+}}[(u32(28))/4] = bitcast<u32>
+    // WGSL: dst_{{[0-9]+}}[(0u)/4] = bitcast<u32>
+    // WGSL: dst_{{[0-9]+}}[(28u)/4] = bitcast<u32>
     // METAL: dst_{{[0-9]+}}[(0U)>>2] = as_type<uint32_t>
     // METAL: dst_{{[0-9]+}}[(28U)>>2] = as_type<uint32_t>
     dst.Store<float4[2]>(0, src.Load<float4[2]>(0));
 
-    // WGSL: dst_{{[0-9]+}}[(u32(32))/4] = bitcast<u32>
-    // WGSL: dst_{{[0-9]+}}[(u32(36))/4] = bitcast<u32>
+    // WGSL: dst_{{[0-9]+}}[(32u)/4] = bitcast<u32>
+    // WGSL: dst_{{[0-9]+}}[(36u)/4] = bitcast<u32>
     // METAL: dst_{{[0-9]+}}[(32U)>>2] = as_type<uint32_t>
     // METAL: dst_{{[0-9]+}}[(36U)>>2] = as_type<uint32_t>
     dst.Store<float[2]>(32, src.Load<float[2]>(32));
 
     // A one-word copy reads the same on WGSL whether or not the array is split, so `METAL_BAD`
     // covers `uint[1]`.
-    // WGSL: dst_{{[0-9]+}}[(u32(40))/4] = {{.+}};
+    // WGSL: dst_{{[0-9]+}}[(40u)/4] = {{.+}};
     // METAL: dst_{{[0-9]+}}[(40U)>>2] = as_type<uint32_t>(
     dst.Store<uint[1]>(40, src.Load<uint[1]>(40));
 
     // The array field `b` is at byte 48 + 16 = 64, a multiple of its 32-byte size.
-    // WGSL: dst_{{[0-9]+}}[(u32(64))/4] = bitcast<u32>
-    // WGSL: dst_{{[0-9]+}}[(u32(92))/4] = bitcast<u32>
+    // WGSL: dst_{{[0-9]+}}[(64u)/4] = bitcast<u32>
+    // WGSL: dst_{{[0-9]+}}[(92u)/4] = bitcast<u32>
     // METAL: dst_{{[0-9]+}}[(64U)>>2] = as_type<uint32_t>
     // METAL: dst_{{[0-9]+}}[(92U)>>2] = as_type<uint32_t>
     dst.Store<WithArrayField>(48, src.Load<WithArrayField>(48));
@@ -64,14 +64,14 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
     // `float[2]`.
     uint t = tid.x * 128;
 
-    // WGSL: [[T44:[A-Za-z0-9_]+]] : u32 = {{.*}} + u32(44);
+    // WGSL: [[T44:[A-Za-z0-9_]+]] : u32 = {{.*}} + 44u;
     // WGSL: dst_{{[0-9]+}}[([[T44]])/4] = {{.+}};
     // METAL: [[T44:[A-Za-z0-9_]+]] = {{.*}} + 44U;
     // METAL: dst_{{[0-9]+}}[([[T44]])>>2] = as_type<uint32_t>(
     dst.StoreAligned<uint[1]>(t + 44, src.LoadAligned<uint[1]>(t + 44));
 
-    // WGSL: [[T96:[A-Za-z0-9_]+]] : u32 = {{.*}} + u32(96);
-    // WGSL: [[T96_28:[A-Za-z0-9_]+]] : u32 = [[T96]] + u32(28);
+    // WGSL: [[T96:[A-Za-z0-9_]+]] : u32 = {{.*}} + 96u;
+    // WGSL: [[T96_28:[A-Za-z0-9_]+]] : u32 = [[T96]] + 28u;
     // WGSL: dst_{{[0-9]+}}[([[T96]])/4] = bitcast<u32>
     // WGSL: dst_{{[0-9]+}}[([[T96_28]])/4] = bitcast<u32>
     // METAL: [[T96:[A-Za-z0-9_]+]] = {{.*}} + 96U;
@@ -80,8 +80,8 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
     // METAL: dst_{{[0-9]+}}[([[T96_28]])>>2] = as_type<uint32_t>
     dst.Store<float4[2]>(t + 96, src.LoadAligned<float4[2]>(t + 96, 32), 32);
 
-    // WGSL: [[T128:[A-Za-z0-9_]+]] : u32 = {{.*}} + u32(128);
-    // WGSL: [[T128_4:[A-Za-z0-9_]+]] : u32 = [[T128]] + u32(4);
+    // WGSL: [[T128:[A-Za-z0-9_]+]] : u32 = {{.*}} + 128u;
+    // WGSL: [[T128_4:[A-Za-z0-9_]+]] : u32 = [[T128]] + 4u;
     // WGSL: dst_{{[0-9]+}}[([[T128]])/4] = bitcast<u32>
     // WGSL: dst_{{[0-9]+}}[([[T128_4]])/4] = bitcast<u32>
     // METAL: [[T128:[A-Za-z0-9_]+]] = {{.*}} + 128U;

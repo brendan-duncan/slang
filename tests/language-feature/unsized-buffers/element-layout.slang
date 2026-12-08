@@ -52,12 +52,12 @@ void computeMain()
 // COMPILE: computeMain
 // SPIRV: OpEntryPoint GLCompute
 // WGSL: struct _MatrixStorage_float2x3_ColMajorstd430
-// WGSL: data{{[_0-9]*}} : array<vec2<f32>, i32(3)>
+// WGSL: data{{[_0-9]*}} : array<vec2<f32>, 3i>
 // WGSL-DAG: var<storage, read> matrices{{[_0-9]*}} : array<_MatrixStorage_float2x3_ColMajorstd430
 // WGSL-DAG: var<storage, read_write> flags{{[_0-9]*}} : array<u32>;
 // WGSL-DAG: var<storage, read_write> output{{[_0-9]*}} : array<f32>;
-// WGSL: flags{{[_0-9]*}}[i32(0)] =
-// WGSL: output{{[_0-9]*}}[i32(0)] =
+// WGSL: flags{{[_0-9]*}}[0i] =
+// WGSL: output{{[_0-9]*}}[0i] =
 // METAL: struct _MatrixStorage_float2x3_ColMajornatural
 // METAL: array<packed_float2, int(3)> data
 // METAL: void update{{[_0-9]*}}(const _MatrixStorage_float2x3_ColMajornatural{{[_0-9]*}} device* views_sized{{[_0-9]*}}, const _MatrixStorage_float2x3_ColMajornatural{{[_0-9]*}} device* views_unsized{{[_0-9]*}}, bool device* writableFlags{{[_0-9]*}}, float device* writableOutput{{[_0-9]*}})

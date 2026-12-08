@@ -17,7 +17,7 @@ static const int grid[2][3] = {
 // Exactly one module-scope `const`, whose initializer inlines the inner arrays as constructor
 // expressions (NOT as references to separately-declared values), and no private variable.
 // WGSL-NOT: var<private>
-// WGSL: {{^}}const grid{{.*}} : array<array<i32, i32(3)>, i32(2)> = array<array<i32, i32(3)>, i32(2)>( array<i32, i32(3)>( i32(1), i32(2), i32(3) ), array<i32, i32(3)>( i32(4), i32(5), i32(6) ) );
+// WGSL: {{^}}const grid{{.*}} : array<array<i32, 3i>, 2i> = array<array<i32, 3i>, 2i>( array<i32, 3i>( 1i, 2i, 3i ), array<i32, 3i>( 4i, 5i, 6i ) );
 
 struct VertexOutput
 {

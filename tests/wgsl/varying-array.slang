@@ -65,7 +65,7 @@ struct Clip
     float cd[2] : SV_ClipDistance;
 };
 
-// CLIP: @builtin(clip_distances) cd_{{[0-9]+}} : array<f32, i32(2)>
+// CLIP: @builtin(clip_distances) cd_{{[0-9]+}} : array<f32, 2i>
 // CLIP-NOT: cd_{{[0-9]+}}_{{[0-9]+}}
 Clip vertClip(float2 p : POSITION)
 {

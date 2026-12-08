@@ -47,8 +47,8 @@ int classify(Mode m)
 // the form the emitter uses), and the case labels are integers — never a bool selector
 // or `case true:`/`case false:`.
 // WGSL: switch(select(i32(0), i32(1),
-// WGSL: case i32(0)
-// WGSL: case i32(1)
+// WGSL: case 0i
+// WGSL: case 1i
 
 // The C-family targets keep the bool selector and must spell the case labels as the
 // canonical bool literals `false`/`true` (`Immediate = false` first, `Deferred = true`

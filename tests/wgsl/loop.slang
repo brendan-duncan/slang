@@ -29,13 +29,13 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
     results[tid.x] = sum + i;
 }
 
-// WGSL: var [[I:i_[0-9]+]] : u32 = u32(0);
+// WGSL: var [[I:i_[0-9]+]] : u32 = 0u;
 // WGSL: loop
 // WGSL: break;
-// WGSL: [[I]] = [[I]] + u32(1);
+// WGSL: [[I]] = [[I]] + 1u;
 // WGSL-NEXT: continue;
 // WGSL: break;
-// WGSL: [[I]] = [[I]] + u32(1);
+// WGSL: [[I]] = [[I]] + 1u;
 
 // SPIRV: OpEntryPoint GLCompute
 // SPIRV: OpLoopMerge

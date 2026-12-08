@@ -7,11 +7,11 @@
 // shader is rejected at creation and no longer matches the reflected offsets.
 
 // CHECK: struct _Array_std140_int2_0
-// CHECK: data_0 : array<vec4<i32>, i32(2)>
+// CHECK: data_0 : array<vec4<i32>, 2i>
 // CHECK: struct EntryPointParams_std140_0
 // CHECK: stride_0 : _Array_std140_int2_0
 // CHECK: var<uniform> entryPointParams_0 : EntryPointParams_std140_0;
-// CHECK-NOT: array<i32, i32(2)>
+// CHECK-NOT: array<i32, 2i>
 
 RWStructuredBuffer<int> outputBuffer;
 

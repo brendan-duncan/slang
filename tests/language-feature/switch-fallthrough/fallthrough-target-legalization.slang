@@ -31,10 +31,10 @@
 // fall through implicitly, so a case-terminating break would be redundant).
 // Warning should be emitted for WGSL (doesn't support fall-through)
 // CHECK-WGSL: warning[E41026]
-// CHECK-WGSL: case i32(0):
-// CHECK-WGSL: x_{{.*}} = i32(100)
+// CHECK-WGSL: case 0i:
+// CHECK-WGSL: x_{{.*}} = 100i
 // CHECK-WGSL-NOT: break
-// CHECK-WGSL: case i32(1):
+// CHECK-WGSL: case 1i:
 
 // Metal should have fall-through - case 0 does NOT have break before case 1
 // No warning should be emitted for Metal (supports fall-through)

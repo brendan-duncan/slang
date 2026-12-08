@@ -302,6 +302,8 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
             }
             break;
         case CompilerOptionName::BindlessSpaceIndex:
+        case CompilerOptionName::InlineThreshold:
+        case CompilerOptionName::IndentWidth:
         case CompilerOptionName::SPIRVResourceHeapStride:
         case CompilerOptionName::SPIRVSamplerHeapStride:
             for (auto v : option.value)
@@ -377,6 +379,7 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::MinPrecisionAs32Bit:
         case CompilerOptionName::WGSLMinify:
         case CompilerOptionName::InlineAllFunctions:
+        case CompilerOptionName::PropagateConstantArguments:
         case CompilerOptionName::TrackLiveness:
         case CompilerOptionName::LoopInversion:
         case CompilerOptionName::AllowGLSL:

@@ -18,7 +18,7 @@ RWStructuredBuffer<int> ibuf;
 
 // WGSL-DAG: var<workgroup> counter_{{[0-9]+}} : atomic<u32>;
 // WGSL-DAG: array<atomic<u32>>
-// WGSL: atomicStore(&(counter_{{[0-9]+}}), u32(0))
+// WGSL: atomicStore(&(counter_{{[0-9]+}}), 0u)
 // WGSL: atomicAdd(&(counter_{{[0-9]+}}
 // WGSL: atomicAdd(&(sbuf_{{[0-9]+}}
 // WGSL: atomicMax(&(bab_{{[0-9]+}}
@@ -40,10 +40,10 @@ void main(uint tid : SV_GroupIndex)
 }
 
 // Multi-word Load/Store are split per word; the stored values are the real values.
-// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), u32(11))
-// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), u32(12))
-// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), u32(13))
-// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), u32(14))
+// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), 11u)
+// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), 12u)
+// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), 13u)
+// BAB: atomicStore(&(bab2_{{[0-9]+}}[{{.*}}]), 14u)
 // BAB: atomicAdd(&(bab2_{{[0-9]+}}
 // BAB: atomicLoad(&(bab2_{{[0-9]+}}
 [numthreads(1, 1, 1)]

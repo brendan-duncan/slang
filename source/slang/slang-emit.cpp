@@ -833,12 +833,61 @@ static HashSet<IRFunc*> findRecursiveFunctions(IRModule* module)
     return result;
 }
 
-// Marks every ordinary function [ForceInline] so the next performForceInlining inlines it into its
-// callers. Entry points, target intrinsics, `__intrinsic_asm` wrappers and [noinline] functions are
-// left alone, and so is every function on a call cycle (direct or mutual recursion), which cannot
-// be inlined; HLSL forbids recursion, and targets that reject it still diagnose it.
-static void markAllFunctionsForceInline(IRModule* module)
+static bool isIntrinsicAsmWrapper(IRFunc* func)
 {
+    for (auto block : func->getBlocks())
+    {
+        if (as<IRGenericAsm>(block->getTerminator()))
+            return true;
+    }
+    return false;
+}
+
+// Collects the calls to `func`. Returns false if `func` is used other than as the callee of a call
+// (for example taken as a value), when its call sites cannot all be known.
+static bool collectDirectCalls(IRFunc* func, List<IRCall*>& outCalls)
+{
+    for (auto use = func->firstUse; use; use = use->nextUse)
+    {
+        auto user = use->getUser();
+        if (as<IRDecoration>(user))
+            continue;
+        auto call = as<IRCall>(user);
+        if (!call || call->getCallee() != func)
+            return false;
+        outCalls.add(call);
+    }
+    return true;
+}
+
+// Whether inlining `func` everywhere costs at most `threshold`: (call sites - 1) * (instructions in
+// its body). A function called once costs nothing, since inlining only moves its body.
+static bool isWithinInlineThreshold(IRFunc* func, Int threshold)
+{
+    List<IRCall*> calls;
+    if (!collectDirectCalls(func, calls) || calls.getCount() == 0)
+        return false;
+    Int instCount = 0;
+    for (auto block : func->getBlocks())
+    {
+        for (auto inst : block->getChildren())
+        {
+            SLANG_UNUSED(inst);
+            instCount++;
+        }
+    }
+    return (calls.getCount() - 1) * instCount <= threshold;
+}
+
+// Marks ordinary functions [ForceInline] so the next performForceInlining inlines them into their
+// callers: every function when `threshold` is negative, otherwise only those within
+// `isWithinInlineThreshold`. Entry points, target intrinsics, `__intrinsic_asm` wrappers and
+// [noinline] functions are left alone, and so is every function on a call cycle (direct or mutual
+// recursion), which cannot be inlined; HLSL forbids recursion, and targets that reject it still
+// diagnose it. Returns whether any function was marked.
+static bool markFunctionsForceInline(IRModule* module, Int threshold)
+{
+    bool marked = false;
     auto recursive = findRecursiveFunctions(module);
     IRBuilder builder(module);
     for (auto inst : module->getGlobalInsts())
@@ -849,21 +898,106 @@ static void markAllFunctionsForceInline(IRModule* module)
         if (func->findDecoration<IREntryPointDecoration>() ||
             func->findDecoration<IRTargetIntrinsicDecoration>() ||
             func->findDecoration<IRNoInlineDecoration>() ||
-            func->findDecoration<IRForceInlineDecoration>() || recursive.contains(func))
+            func->findDecoration<IRForceInlineDecoration>() || recursive.contains(func) ||
+            isIntrinsicAsmWrapper(func))
             continue;
-        // An `__intrinsic_asm` wrapper has nothing to inline.
-        bool isAsmWrapper = false;
-        for (auto block : func->getBlocks())
-        {
-            if (as<IRGenericAsm>(block->getTerminator()))
-            {
-                isAsmWrapper = true;
-                break;
-            }
-        }
-        if (!isAsmWrapper)
-            builder.addForceInlineDecoration(func);
+        if (threshold >= 0 && !isWithinInlineThreshold(func, threshold))
+            continue;
+        builder.addForceInlineDecoration(func);
+        marked = true;
     }
+    return marked;
+}
+
+static bool markAllFunctionsForceInline(IRModule* module)
+{
+    return markFunctionsForceInline(module, -1);
+}
+
+// For a function whose every use is a direct call: a parameter that receives the same constant at
+// every call site is replaced by that constant, and every parameter left unused is removed from
+// the function and its calls. Returns whether anything changed.
+static bool propagateConstantArguments(IRModule* module)
+{
+    bool changed = false;
+    IRBuilder builder(module);
+    List<IRFunc*> funcs;
+    for (auto inst : module->getGlobalInsts())
+    {
+        if (auto func = as<IRFunc>(inst))
+            funcs.add(func);
+    }
+    for (auto func : funcs)
+    {
+        // An `__intrinsic_asm` wrapper refers to its arguments by position.
+        if (!func->getFirstBlock() || func->findDecoration<IREntryPointDecoration>() ||
+            func->findDecoration<IRTargetIntrinsicDecoration>() ||
+            func->findDecoration<IRKeepAliveDecoration>() || isIntrinsicAsmWrapper(func))
+            continue;
+        List<IRCall*> calls;
+        if (!collectDirectCalls(func, calls) || calls.getCount() == 0)
+            continue;
+        List<IRParam*> params;
+        for (auto param : func->getParams())
+            params.add(param);
+        bool argCountsMatch = true;
+        for (auto call : calls)
+        {
+            if (call->getArgCount() != (UInt)params.getCount())
+                argCountsMatch = false;
+        }
+        if (!argCountsMatch)
+            continue;
+
+        for (Index i = 0; i < params.getCount(); i++)
+        {
+            auto constant = as<IRConstant>(calls[0]->getArg(i));
+            if (!constant || !params[i]->hasUses())
+                continue;
+            bool sameEverywhere = true;
+            for (auto call : calls)
+            {
+                if (call->getArg(i) != constant)
+                    sameEverywhere = false;
+            }
+            if (!sameEverywhere)
+                continue;
+            params[i]->replaceUsesWith(constant);
+            changed = true;
+        }
+
+        List<Index> kept;
+        for (Index i = 0; i < params.getCount(); i++)
+        {
+            if (params[i]->hasUses())
+                kept.add(i);
+        }
+        if (kept.getCount() == params.getCount())
+            continue;
+        List<IRType*> paramTypes;
+        for (auto i : kept)
+            paramTypes.add(params[i]->getFullType());
+        for (auto call : calls)
+        {
+            List<IRInst*> args;
+            for (auto i : kept)
+                args.add(call->getArg(i));
+            builder.setInsertBefore(call);
+            auto newCall = builder.emitCallInst(call->getFullType(), func, args);
+            call->transferDecorationsTo(newCall);
+            call->replaceUsesWith(newCall);
+            call->removeAndDeallocate();
+        }
+        for (auto param : params)
+        {
+            if (!param->hasUses())
+                param->removeAndDeallocate();
+        }
+        builder.setInsertBefore(func);
+        func->setFullType(builder.getFuncType(paramTypes, func->getResultType()));
+        changed = true;
+    }
+    return changed;
 }
 
 // Returns true if every use of `addr` (through field/element addresses) is the destination of a store.
@@ -3353,6 +3487,35 @@ Result linkAndOptimizeIR(
 
     SLANG_PASS(performForceInlining);
 
+    // Selective inlining and constant-argument propagation run here, after lowering and the main
+    // optimization, so the call counts they rely on match the emitted code: earlier, calls that
+    // later turn out dead or duplicated still count. Each change can expose more (a constant
+    // argument after inlining, a single remaining call after simplification), so they repeat.
+    {
+        auto& lateOptions = targetProgram->getOptionSet();
+        const Int inlineThreshold =
+            lateOptions.hasOption(CompilerOptionName::InlineThreshold) &&
+                    !lateOptions.getBoolOption(CompilerOptionName::InlineAllFunctions)
+                ? lateOptions.getIntOption(CompilerOptionName::InlineThreshold)
+                : -1;
+        const bool propagateConstants =
+            lateOptions.getBoolOption(CompilerOptionName::PropagateConstantArguments);
+        for (int round = 0; round < 8 && (inlineThreshold >= 0 || propagateConstants); round++)
+        {
+            bool changed = false;
+            if (propagateConstants && SLANG_PASS(propagateConstantArguments))
+                changed = true;
+            if (inlineThreshold >= 0 && SLANG_PASS(markFunctionsForceInline, inlineThreshold))
+            {
+                SLANG_PASS(performForceInlining);
+                changed = true;
+            }
+            if (!changed)
+                break;
+            SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
+        }
+    }
+
     if (emitSpirvDirectly)
     {
         SLANG_PASS(performIntrinsicFunctionInlining);
@@ -3693,6 +3856,9 @@ SlangResult CodeGenContext::emitEntryPointsSourceFromIR(ComPtr<IArtifact>& outAr
     }
 
     SourceWriter sourceWriter(sourceManager, lineDirectiveMode, sourceMap);
+    if (getTargetProgram()->getOptionSet().hasOption(CompilerOptionName::IndentWidth))
+        sourceWriter.setIndentWidth(
+            getTargetProgram()->getOptionSet().getIntOption(CompilerOptionName::IndentWidth));
 
     CLikeSourceEmitter::Desc desc;
 

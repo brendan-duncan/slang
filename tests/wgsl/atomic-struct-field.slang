@@ -39,7 +39,7 @@ struct Outer { Inner inner; uint bins[4]; float x; };
 RWStructuredBuffer<Outer> outerBuffer;
 
 // NEST: count_{{[0-9]+}} : atomic<u32>
-// NEST: bins_{{[0-9]+}} : array<atomic<u32>, i32(4)>
+// NEST: bins_{{[0-9]+}} : array<atomic<u32>, 4i>
 // NEST: atomicAdd(&(
 // NEST: atomicAdd(&(
 [numthreads(32, 1, 1)]

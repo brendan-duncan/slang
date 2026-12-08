@@ -11,7 +11,7 @@ RWStructuredBuffer<uint> outBuf;
 uniform P p;
 
 // CHECK-LABEL: fn main
-// CHECK: outBuf_0[i32(0)] = {{.*}}p_0.s_0.data_0[u32(1)].x + {{.*}}p_0.o_0;
+// CHECK: outBuf_0[0i] = {{.*}}p_0.s_0.data_0[1u].x + {{.*}}p_0.o_0;
 [numthreads(1, 1, 1)]
 void main()
 {

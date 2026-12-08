@@ -19,7 +19,7 @@ struct FSInput
 [shader("fragment")]
 float4 fragVector(FSInput input) : SV_Target
 {
-    // WGSL-DAG: vec4<f32>((fwidth(
+    // WGSL-DAG: vec4<f32>(fwidth(
     return float4(fwidth(input.uv), 0.0, 1.0);
 }
 

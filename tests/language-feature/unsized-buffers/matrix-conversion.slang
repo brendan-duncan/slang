@@ -48,10 +48,10 @@ void computeMain()
 }
 
 // WGSL: struct _MatrixStorage_float2x2_ColMajorstd430
-// WGSL: data{{[_0-9]*}} : array<vec2<f32>, i32(2)>
+// WGSL: data{{[_0-9]*}} : array<vec2<f32>, 2i>
 // WGSL-DAG: var<storage, read> source{{[_0-9]*}} : array<Element_std430
 // WGSL-DAG: var<storage, read_write> destination{{[_0-9]*}} : array<Element_std430
-// WGSL: destination{{[_0-9]*}}[i32(0)].matrix{{[_0-9]*}}.data{{[_0-9]*}}[i32(1)][i32(0)] = 7.0f;
+// WGSL: destination{{[_0-9]*}}[0i].matrix{{[_0-9]*}}.data{{[_0-9]*}}[1i][0i] = 7.0f;
 // SPIRV: OpEntryPoint GLCompute
 // METAL: struct _MatrixStorage_float2x2_ColMajornatural
 // METAL: array<packed_float2, int(2)> data

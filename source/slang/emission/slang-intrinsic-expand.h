@@ -63,6 +63,9 @@ protected:
     // slot, `$q` a string numbered without the sampler that lowering injected. See
     // shader-slang/slang#11669.
     bool m_skipCombinedSamplerOperand = false;
+
+    // Omit parentheses around arguments and call-shaped expansions that cannot need them.
+    bool m_omitRedundantParens = false;
 };
 
 } // namespace Slang

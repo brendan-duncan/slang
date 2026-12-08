@@ -17,7 +17,7 @@
 // CHECK: enable subgroups;
 // CHECK: fn computeMain(
 // CHECK-SAME: @builtin(subgroup_size) [[LC:[A-Za-z0-9_]+]] : u32
-// CHECK: u32(256) / [[LC]];
+// CHECK: 256u / [[LC]];
 // CHECK: subgroupAdd(
 
 static const uint32_t kWgSize = 256;

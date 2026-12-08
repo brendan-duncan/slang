@@ -13,7 +13,7 @@ struct VSOut
 // SPV: OpEntryPoint
 // SPV: BuiltIn ClipDistance
 // WGSL: enable clip_distances;
-// WGSL: @builtin(clip_distances) clip_{{[0-9]+}} : array<f32, i32(3)>
+// WGSL: @builtin(clip_distances) clip_{{[0-9]+}} : array<f32, 3i>
 VSOut vsMain(uint vid: SV_VertexID)
 {
     VSOut o;

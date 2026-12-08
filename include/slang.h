@@ -1399,6 +1399,19 @@ typedef uint32_t SlangSizeT;
         // and outputs) stays 32-bit, so both forms use the same layouts.
         WGSLHalfAlias = 169,
 
+        // `int`: Inline a function into its callers when (call sites - 1) * (instructions in its
+        // body) <= N. Decided after the main lowering and optimization, so the call counts are
+        // those of the emitted code, and repeated until no further function qualifies. 0 inlines
+        // only functions called once. Has no effect with `InlineAllFunctions`.
+        InlineThreshold = 170,
+
+        // `bool`: When every call to a function passes the same constant for a parameter,
+        // substitute the constant into the function, and remove parameters that are unused.
+        PropagateConstantArguments = 171,
+
+        // `int`: Number of spaces per indentation level in emitted source code (default 4).
+        IndentWidth = 172,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,

@@ -29,7 +29,7 @@ struct S
 // In the optimized IR, the index `t * 2` has a single use, in the element address inside the
 // `if`.
 // SRC-LABEL: branchIndex_0(
-// SRC: [[VAR:_S[0-9]+]]{{.*}} = {{(int\(|i32\()?}}0{{\)?}};
+// SRC: [[VAR:_S[0-9]+]]{{.*}} = {{(int\(|i32\()?}}0{{(\)|i)?}};
 // SRC: if
 // SRC: [[IDX:_S[0-9]+]] {{.*}}= {{.*}}t_0 *
 // SRC: [[VAR]] = [[IDX]];
@@ -60,7 +60,7 @@ uint branchIndexTwoUses(inout S s, bool c, int t)
 
 // The index is read inside the `if` and must not be re-read after the store to `s.top`.
 // SRC-LABEL: branchIndexAfterStore_0(
-// SRC: [[SVAR:_S[0-9]+]]{{.*}} = {{(int\(|i32\()?}}0{{\)?}};
+// SRC: [[SVAR:_S[0-9]+]]{{.*}} = {{(int\(|i32\()?}}0{{(\)|i)?}};
 // SRC: if
 // SRC: [[SIDX:_S[0-9]+]] {{.*}}= {{.*}}top_0;
 // SRC: [[SVAR]] = [[SIDX]];
@@ -126,7 +126,7 @@ struct EntryArray
 // Two always-folded instructions, a `FieldAddress` of a `getElementPtr`, are copied to the
 // store after the `if`, and the copy of the inner one is made for the copy of the outer one.
 // SRC-LABEL: branchField_0(
-// SRC: [[FVAR:_S[0-9]+]]{{.*}} = {{(int\(|i32\()?}}0{{\)?}};
+// SRC: [[FVAR:_S[0-9]+]]{{.*}} = {{(int\(|i32\()?}}0{{(\)|i)?}};
 // SRC: if
 // SRC: [[FIDX:_S[0-9]+]] {{.*}}= {{.*}}t_{{[0-9]+}} *
 // SRC: [[FVAR]] = [[FIDX]];

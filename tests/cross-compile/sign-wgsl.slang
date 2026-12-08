@@ -27,5 +27,5 @@ void main()
     outputBuffer[0].vector_result = vector_result;
     
     // WGSL-DAG: i32(sign(
-    // WGSL-DAG: vec2<i32>(sign((vec2<f32>
+    // WGSL-DAG: vec2<i32>(sign(vec2<f32>
 }

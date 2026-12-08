@@ -31,13 +31,13 @@
 // Each loaded word is shifted, bit-cast, and element 0 of the bitcast is the loaded half.
 // CONST: fn constantOffsetMain
 // CONST: outputBuffer_{{[0-9]+}}[dispatchThreadID_{{[0-9]+}}.x] = vec4<f32>(
-// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(u32(0))/4] >> (u32(0))))[i32(0)]),
-// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(u32(0))/4] >> (u32(16))))[i32(0)]),
-// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(u32(256))/4] >> (u32(0))))[i32(0)])
-// CONST-SAME: + f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(u32(256))/4] >> (u32(16))))[i32(0)]),
-// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(u32(264))/4] >> (u32(0))))[i32(0)])
-// CONST-SAME: + f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(u32(264))/4] >> (u32(16))))[i32(0)])
-// CONST-SAME: + bitcast<f32>(pool_{{[0-9]+}}[(u32(260))/4]));
+// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(0u)/4] >> (0u)))[0i]),
+// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(0u)/4] >> (16u)))[0i]),
+// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(256u)/4] >> (0u)))[0i])
+// CONST-SAME: + f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(256u)/4] >> (16u)))[0i]),
+// CONST-SAME: f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(264u)/4] >> (0u)))[0i])
+// CONST-SAME: + f32(bitcast<vec2<f16>>((pool_{{[0-9]+}}[(264u)/4] >> (16u)))[0i])
+// CONST-SAME: + bitcast<f32>(pool_{{[0-9]+}}[(260u)/4]));
 
 struct Record
 {

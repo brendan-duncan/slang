@@ -12,7 +12,7 @@
 
 // WGSL-DAG: unpack2x16float(
 // WGSL-DAG: pack2x16float(
-// WGSL-DAG: bitcast<vec4<u32>>((x
+// WGSL-DAG: bitcast<vec4<u32>>(x
 // WGSL-DAG: inverseSqrt(r
 // WGSL-DAG: )) % ((
 

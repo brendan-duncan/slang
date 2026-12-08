@@ -66,8 +66,9 @@ void SourceWriter::_emitTextSpan(char const* textBegin, char const* textEnd)
         m_isAtStartOfLine = false;
         for (Int ii = 0; ii < m_indentLevel; ++ii)
         {
-            char const* indentString = "    ";
-            size_t indentStringSize = strlen(indentString);
+            static const char kSpaces[] = "                ";
+            const size_t indentStringSize = size_t(m_indentWidth);
+            char const* indentString = kSpaces;
             emitRawTextSpan(indentString, indentString + indentStringSize);
 
             // We will also update our tracking location, just in

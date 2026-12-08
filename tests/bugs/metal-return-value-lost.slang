@@ -80,7 +80,7 @@ void computeMain(uint tid : SV_GroupIndex)
 // WGSL splits the `Vec` locals into their fields (splitStructVars), so the returned data is
 // the split `data` array, written in the loop and read after it.
 // WGSL: loop
-// WGSL: [[DATA:[A-Za-z_0-9]+]][i32(0)] = 30.0f;
-// WGSL: [[DATA]][i32(1)] = 70.0f;
-// WGSL: if(([[DATA]][i32(0)]) == 30.0f)
-// WGSL: passed_0 = ([[DATA]][i32(1)]) == 70.0f;
+// WGSL: [[DATA:[A-Za-z_0-9]+]][0i] = 30.0f;
+// WGSL: [[DATA]][1i] = 70.0f;
+// WGSL: if(([[DATA]][0i]) == 30.0f)
+// WGSL: passed_0 = ([[DATA]][1i]) == 70.0f;

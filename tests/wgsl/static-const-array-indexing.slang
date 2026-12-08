@@ -22,7 +22,7 @@ static const float2 positions[] = {
 // The constant array must not be emitted as a private variable...
 // WGSL-NOT: var<private>
 // ...but as a module-scope `const` that keeps its inline initializer.
-// WGSL: {{^}}const positions{{.*}} : array<vec2<f32>, i32(4)> = array<vec2<f32>, i32(4)>(
+// WGSL: {{^}}const positions{{.*}} : array<vec2<f32>, 4i> = array<vec2<f32>, 4i>(
 
 struct VertexOutput
 {

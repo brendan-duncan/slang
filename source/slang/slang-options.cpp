@@ -1316,6 +1316,21 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Inline every function into its callers before optimization, except recursive "
          "(directly or mutually) functions."},
+        {OptionKind::InlineThreshold,
+         "-inline-threshold",
+         "-inline-threshold <N>",
+         "Inline a function into its callers when (call sites - 1) * (instructions in its body) "
+         "<= N, deciding after optimization so the call counts match the emitted code. 0 inlines "
+         "only functions called once. Has no effect with -inline-all-functions."},
+        {OptionKind::PropagateConstantArguments,
+         "-propagate-constant-args",
+         nullptr,
+         "When every call to a function passes the same constant for a parameter, substitute "
+         "the constant into the function, and remove parameters that are unused."},
+        {OptionKind::IndentWidth,
+         "-indent-width",
+         "-indent-width <N>",
+         "Number of spaces per indentation level in emitted source code (default 4)."},
         {OptionKind::HLSLMethodsMutatingByDefault,
          "-fhlsl-methods-mutating-by-default",
          nullptr,
@@ -3493,6 +3508,7 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
         case OptionKind::MinPrecisionAs32Bit:
         case OptionKind::WGSLMinify:
         case OptionKind::InlineAllFunctions:
+        case OptionKind::PropagateConstantArguments:
         case OptionKind::EnableExperimentalDynamicDispatch:
         case OptionKind::EmitIr:
         case OptionKind::DumpIntermediates:
@@ -4827,6 +4843,14 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
                 CommandLineArg targetTriple;
                 SLANG_RETURN_ON_FAIL(m_reader.expectArg(targetTriple));
                 linkage->m_optionSet.set(CompilerOptionName::LLVMTargetTriple, targetTriple.value);
+                break;
+            }
+        case OptionKind::InlineThreshold:
+        case OptionKind::IndentWidth:
+            {
+                Int value = 0;
+                SLANG_RETURN_ON_FAIL(_expectUInt(arg, value));
+                linkage->m_optionSet.set(optionKind, (int)value);
                 break;
             }
         case OptionKind::WGSLHalfAlias:

@@ -71,18 +71,18 @@ void computeMain(uint3 dispatchThreadID: SV_DispatchThreadID)
 // METAL-NOT: NonUniformResourceIndex
 
 // WGSL-NOT: NonUniformResourceIndex
-// WGSL: textures_{{[0-9]+}} : binding_array<texture_2d<f32>, i32(8)>;
-// WGSL: textureSampleLevel((textures_{{[0-9]+}}[materialIndices_{{[0-9]+}}[{{.*}}(0.0f)
-// WGSL: textureSampleLevel((textures_{{[0-9]+}}[u32(f32({{.*}}(1.0f)
-// WGSL: textureSampleLevel((textures_{{[0-9]+}}[{{[A-Za-z0-9_.]+}}]{{.*}}(2.0f)
+// WGSL: textures_{{[0-9]+}} : binding_array<texture_2d<f32>, 8i>;
+// WGSL: textureSampleLevel((textures_{{[0-9]+}}[materialIndices_{{[0-9]+}}[{{.*}}0.0f)
+// WGSL: textureSampleLevel((textures_{{[0-9]+}}[u32(f32({{.*}}1.0f)
+// WGSL: textureSampleLevel((textures_{{[0-9]+}}[{{[A-Za-z0-9_.]+}}]{{.*}}2.0f)
 // WGSL: sampleTexture_{{[0-9]+}}(textures_{{[0-9]+}}[materialIndices_{{[0-9]+}}[
 // WGSL-NOT: NonUniformResourceIndex
 
 // WGSL_UNBOUNDED-NOT: NonUniformResourceIndex
 // WGSL_UNBOUNDED: textures_{{[0-9]+}} : binding_array<texture_2d<f32>>;
-// WGSL_UNBOUNDED: textureSampleLevel((textures_{{[0-9]+}}[materialIndices_{{[0-9]+}}[{{.*}}(0.0f)
-// WGSL_UNBOUNDED: textureSampleLevel((textures_{{[0-9]+}}[u32(f32({{.*}}(1.0f)
-// WGSL_UNBOUNDED: textureSampleLevel((textures_{{[0-9]+}}[{{[A-Za-z0-9_.]+}}]{{.*}}(2.0f)
+// WGSL_UNBOUNDED: textureSampleLevel((textures_{{[0-9]+}}[materialIndices_{{[0-9]+}}[{{.*}}0.0f)
+// WGSL_UNBOUNDED: textureSampleLevel((textures_{{[0-9]+}}[u32(f32({{.*}}1.0f)
+// WGSL_UNBOUNDED: textureSampleLevel((textures_{{[0-9]+}}[{{[A-Za-z0-9_.]+}}]{{.*}}2.0f)
 // WGSL_UNBOUNDED: sampleTexture_{{[0-9]+}}(textures_{{[0-9]+}}[materialIndices_{{[0-9]+}}[
 // WGSL_UNBOUNDED-NOT: NonUniformResourceIndex
 

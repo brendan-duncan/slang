@@ -38,7 +38,7 @@ cbuffer Cam : register(b1)
 };
 
 // PART: transpose(
-// PART: [i32(2)]
+// PART: [2i]
 // PART: transpose(
 float4 partialMain(float3 pos : POSITION, int i : TEXCOORD0) : SV_Position
 {

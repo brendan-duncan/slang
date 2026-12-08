@@ -20,9 +20,9 @@ RWStructuredBuffer<float4> outputBuffer;
 // WDOT-NOT: : f32 = {{_S[0-9]+}}.{{[xyz]}};
 // Four single-offset gathers per call (offsets may be hoisted into function-scope consts), then
 // component w taken from each.
-// WGSL-COUNT-4: textureGather((i32(1)), (colorTex_{{[0-9]+}}), (samp_{{[0-9]+}}),
+// WGSL-COUNT-4: textureGather(1i, colorTex_{{[0-9]+}}, samp_{{[0-9]+}},
 // WGSL: vec4<f32>({{_S[0-9]+}}, {{_S[0-9]+}}, {{_S[0-9]+}}, {{_S[0-9]+}}.w)
-// WGSL-COUNT-4: textureGatherCompare((depthTex_{{[0-9]+}}), (cmpSamp_{{[0-9]+}}),
+// WGSL-COUNT-4: textureGatherCompare(depthTex_{{[0-9]+}}, cmpSamp_{{[0-9]+}},
 // WGSL: vec4<f32>({{_S[0-9]+}}, {{_S[0-9]+}}, {{_S[0-9]+}}, {{_S[0-9]+}}.w)
 // METAL-COUNT-4: (colorTex_{{[0-9]+}}).gather((samp_{{[0-9]+}}), (uv_{{[0-9]+}}),
 // METAL-COUNT-4: (depthTex_{{[0-9]+}}).gather_compare((cmpSamp_{{[0-9]+}}), (uv_{{[0-9]+}}), (0.5f),

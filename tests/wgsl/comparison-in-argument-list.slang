@@ -51,7 +51,7 @@ int compareInCall(float a, float b)
 [noinline]
 int compareWithLiteral(int i)
 {
-    // WGSL-DAG: pick{{[_0-9]+}}((i{{[_0-9]+}} < i32(2)), (i{{[_0-9]+}} > i32(2)))
+    // WGSL-DAG: pick{{[_0-9]+}}((i{{[_0-9]+}} < 2i), (i{{[_0-9]+}} > 2i))
     return pick(i < 2, i > 2);
 }
 

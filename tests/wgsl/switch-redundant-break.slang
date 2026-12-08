@@ -33,11 +33,11 @@ void plainMain(uint3 tid : SV_DispatchThreadID)
 }
 
 //PLAIN: switch(
-//PLAIN: i32(10)
+//PLAIN: 10i
 //PLAIN-NEXT: }
-//PLAIN: i32(20)
+//PLAIN: 20i
 //PLAIN-NEXT: }
-//PLAIN: i32(30)
+//PLAIN: 30i
 //PLAIN-NEXT: }
 //PLAIN-NOT: break
 
@@ -67,9 +67,9 @@ void earlyMain(uint3 tid : SV_DispatchThreadID)
 }
 
 //EARLY: switch(
-//EARLY: i32(1)
+//EARLY: 1i
 //EARLY-NEXT: break;
-//EARLY: i32(2)
+//EARLY: 2i
 //EARLY-NEXT: }
-//EARLY: i32(3)
+//EARLY: 3i
 //EARLY-NEXT: }

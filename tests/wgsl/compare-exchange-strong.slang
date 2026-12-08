@@ -13,8 +13,8 @@ groupshared Atomic<int> groupLock;
 
 // SPV: OpEntryPoint
 // WGSL: let [[CAS:[A-Za-z0-9_]+_cas]]_ptr = &(locks_{{[0-9]+}}[{{.*}}]);
-// WGSL-NEXT: let [[CAS]]_cmp = u32(0);
-// WGSL-NEXT: let [[CAS]]_val = u32(1);
+// WGSL-NEXT: let [[CAS]]_cmp = 0u;
+// WGSL-NEXT: let [[CAS]]_val = 1u;
 // WGSL-NEXT: var [[CAS]] = atomicCompareExchangeWeak([[CAS]]_ptr, [[CAS]]_cmp, [[CAS]]_val);
 // WGSL-NEXT: loop
 // WGSL-NEXT: {
@@ -31,7 +31,7 @@ groupshared Atomic<int> groupLock;
 // WGSL: = [[CAS2]].old_value;
 
 // WGSL: let [[CAS3:[A-Za-z0-9_]+_cas]]_ptr = &(groupLock_{{[0-9]+}});
-// WGSL-NEXT: let [[CAS3]]_cmp = i32(0);
+// WGSL-NEXT: let [[CAS3]]_cmp = 0i;
 // WGSL-NEXT: let [[CAS3]]_val = i32(-1);
 [numthreads(64, 1, 1)]
 void computeMain(uint3 tid: SV_DispatchThreadID)
