@@ -179,6 +179,54 @@ static bool _isUncheckedLocalVar(const Decl* decl)
     return isUnchecked && isLocalVar(decl);
 }
 
+/// True if looking up `name` through `transparentMemberDecl` cannot find anything, which lets
+/// lookup skip it without computing its type.
+///
+/// This covers the variables that HLSL `cbuffer`/`tbuffer` blocks desugar into: a transparent
+/// variable of type `ConstantBuffer<S>` (or `TextureBuffer<S>`) where `S` is a struct generated
+/// from the block's members. `ConstantBuffer` has no members of its own, so only `S` can provide a
+/// match. Every lookup that reaches module scope searches every such variable, through the wrapper
+/// type and its supertypes, which made name lookup a large part of checking shaders that declare
+/// many constant buffers.
+///
+/// The check is conservative: anything that could make `S` provide members beyond its direct ones
+/// (nested transparent members, extensions) falls back to the full search. `S` cannot have
+/// inheritance clauses: those are only written in a struct's header, and `S` is generated from the
+/// block's body.
+///
+/// Lookups made while parsing have no semantics context. They matter as much: the parser looks up
+/// the first identifier of every statement to see whether it names a syntax declaration. Without a
+/// semantics context the full search does not consider extensions either, so the extension check
+/// is only needed when there is one.
+static bool _transparentMemberCannotProvideName(
+    Decl* transparentMemberDecl,
+    Name* name,
+    LookupRequest const& request)
+{
+    if (request.isCompletionRequest())
+        return false;
+    auto varDecl = as<VarDeclBase>(transparentMemberDecl);
+    if (!varDecl || !varDecl->hasModifier<ImplicitParameterGroupVariableModifier>())
+        return false;
+    // `ConstantBuffer<T>` and `TextureBuffer<T>` declare no members and have no extensions.
+    auto groupType = as<UniformParameterGroupType>(varDecl->type.type);
+    if (!as<ConstantBufferType>(groupType) && !as<TextureBufferType>(groupType))
+        return false;
+    auto elementType = as<DeclRefType>(groupType->getElementType());
+    if (!elementType)
+        return false;
+    auto structDecl = as<StructDecl>(elementType->getDeclRef().getDecl());
+    if (!structDecl || !structDecl->hasModifier<ImplicitParameterGroupElementTypeModifier>())
+        return false;
+    if (structDecl->getTransparentDirectMemberDecls().getCount() != 0)
+        return false;
+    if (request.semantics &&
+        getCandidateExtensions(elementType->getDeclRef(), request.semantics).getCount() != 0)
+        return false;
+    auto membersOfName = structDecl->getDirectMemberDeclsOfName(name);
+    return !(membersOfName.begin() != membersOfName.end());
+}
+
 /// Look up direct members (those declared in `containerDeclRef` itself, as well
 /// as transitively through any direct members that are marked "transparent."
 ///
@@ -272,6 +320,9 @@ static void _lookUpDirectAndTransparentMembers(
 
     for (auto transparentMemberDecl : containerDecl->getTransparentDirectMemberDecls())
     {
+        if (_transparentMemberCannotProvideName(transparentMemberDecl, name, request))
+            continue;
+
         // The reference to the transparent member should use the same
         // path as we used in referring to its parent.
         DeclRef<Decl> transparentMemberDeclRef =
