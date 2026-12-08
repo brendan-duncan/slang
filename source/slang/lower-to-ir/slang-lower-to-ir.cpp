@@ -7503,15 +7503,6 @@ struct ExprLoweringVisitorBase : public ExprVisitor<Derived, LoweredValInfo>
         // feels kind of messy and gross.
 
         auto initVal = lowerLValueExpr(context, expr->decl->initExpr);
-        if (expr->decl->hasModifier<MutableLocalTempVarModifier>() &&
-            initVal.flavor == LoweredValInfo::Flavor::Simple)
-        {
-            // An r-value receiver of a mutating call: give it storage so it can be mutated.
-            auto irType = lowerType(context, expr->decl->type.type);
-            auto var = createVar(context, irType);
-            assign(context, var, initVal);
-            initVal = var;
-        }
         context->setGlobalValue(expr->decl, initVal);
         auto bodyVal = lowerSubExpr(expr->body);
         return bodyVal;

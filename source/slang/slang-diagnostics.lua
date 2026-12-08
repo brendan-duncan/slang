@@ -1087,20 +1087,6 @@ err(
 )
 
 err(
-    "out-of-line-member-container-not-found",
-    20027,
-    "unknown struct or namespace in out-of-class definition",
-    span { loc = "location", message = "'~name:Name' does not name a struct or namespace declared before this out-of-class definition" }
-)
-
-err(
-    "out-of-line-member-not-function",
-    20028,
-    "qualified name used to declare a non-function",
-    span { loc = "location", message = "a qualified name 'S::member' can only be used to define a member function outside its struct" }
-)
-
-err(
     "signed-type-name-in-hlsl",
     20021,
     "'signed' is not supported in HLSL",
@@ -4076,13 +4062,6 @@ err(
     30622,
     "more than one default initializer was found for type '~type:Type'",
     span { loc = "decl:Decl", message = "more than one default initializer was found for type '~type'" }
-)
-
-warning(
-    "groupshared-initializer-ignored",
-    30699,
-    "groupshared variable initializer ignored",
-    span { loc = "decl:Decl", message = "the initializer of groupshared variable '~decl' is ignored, as in other HLSL compilers; initialize it in the shader body instead" }
 )
 
 err(

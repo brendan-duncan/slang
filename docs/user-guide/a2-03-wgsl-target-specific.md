@@ -170,12 +170,6 @@ Other operations on such a texture, namely `SampleLevel`, `Sample`, `Load` and `
 `SampleBias` and `SampleGrad` have no depth-texture equivalent in WGSL and produce error 55220 (`wgsl-depth-texture-unsupported-operation`).
 
 
-Groupshared initializers
-------------------------
-
-WGSL does not allow initializers on `var<workgroup>` variables. As in other HLSL compilers, an initializer on a `groupshared` variable is ignored, and Slang issues warning 30699.
-
-
 Pointers
 --------
 

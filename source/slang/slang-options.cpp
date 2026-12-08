@@ -1066,10 +1066,9 @@ void initCommandOptions(CommandOptions& options)
         {OptionKind::MinPrecisionAs32Bit,
          "-min-precision-as-32bit",
          nullptr,
-         "Compile 16-bit types at 32 bits: the HLSL minimum-precision types (min16float, "
-         "min16int, ...), which Slang treats as 16-bit types, and half, int16_t and uint16_t. "
-         "Matches HLSL compilers that do not enable native 16-bit types: reflection lays these "
-         "types out at 32 bits, and half literals keep 32-bit precision."},
+         "Compile the 16-bit types half, int16_t and uint16_t at 32 bits, as HLSL compilers that "
+         "do not enable native 16-bit types compile the minimum-precision types: reflection lays "
+         "these types out at 32 bits, and half literals keep 32-bit precision."},
         {OptionKind::WGSLMinify,
          "-wgsl-minify",
          nullptr,

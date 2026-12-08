@@ -6,20 +6,20 @@
 
 cbuffer CB
 {
-    min16float4 _Tint;
-    min16float4 _Arr[3];
-    min16float _Sc[2];
-    min16float _Mul;
-    min16float3x3 _Rot;
+    half4 _Tint;
+    half4 _Arr[3];
+    half _Sc[2];
+    half _Mul;
+    half3x3 _Rot;
 };
-Texture2D<min16float4> _MainTex;
+Texture2D<half4> _MainTex;
 SamplerState sampler_MainTex;
-StructuredBuffer<min16float4> _Buf;
+StructuredBuffer<half4> _Buf;
 
 struct V2F
 {
     float4 pos : SV_Position;
-    min16float2 uv : TEXCOORD0;
+    half2 uv : TEXCOORD0;
 };
 
 // CHECK: alias UnityHalf = f32;
@@ -46,10 +46,10 @@ struct V2F
 // NOALIAS-NOT: UnityHalf
 // NOALIAS-NOT: f16
 
-min16float4 frag(V2F i) : SV_Target
+half4 frag(V2F i) : SV_Target
 {
-    min16float4 c = _MainTex.Sample(sampler_MainTex, i.uv) * _Tint;
-    c.rgb = mul(_Rot, c.rgb) * _Mul + fwidth(i.uv.x) * min16float(0.5);
+    half4 c = _MainTex.Sample(sampler_MainTex, i.uv) * _Tint;
+    c.rgb = mul(_Rot, c.rgb) * _Mul + fwidth(i.uv.x) * half(0.5);
     c += _Buf[0] + _Arr[1] + _Sc[1];
     return c;
 }

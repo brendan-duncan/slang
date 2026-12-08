@@ -10,7 +10,7 @@ struct S
     float a;
     half b;
     half2 c;
-    min16uint d;
+    uint16_t d;
     float e;
 };
 StructuredBuffer<S> sb;

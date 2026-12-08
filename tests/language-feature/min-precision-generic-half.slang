@@ -1,4 +1,4 @@
-// With -min-precision-as-32bit, half (and min16float) is the same type as float, so generic
+// With -min-precision-as-32bit, half is the same type as float, so generic
 // `T is half` / `T is float` tests fold consistently: both half and float take the float branch.
 //TEST:COMPARE_COMPUTE(targets=cpu, filecheck-buffer=CHECK): -output-using-type -Xslang -min-precision-as-32bit
 
@@ -20,7 +20,7 @@ void computeMain()
     outputBuffer[0] = kind<half>();
     outputBuffer[1] = kind<float>();
     outputBuffer[2] = kind<int>();
-    outputBuffer[3] = kind<min16float>();
+    outputBuffer[3] = kind<half>();
     // CHECK: type: int32_t
     // CHECK-NEXT: 2
     // CHECK-NEXT: 2

@@ -1975,10 +1975,6 @@ public:
     template<typename F>
     Expr* moveTemp(Expr* const& expr, F const& func);
 
-    /// Bind `expr` to a fresh temporary and return an l-value reference to it (HLSL calls of
-    /// default-mutating methods on non-l-value receivers).
-    Expr* moveToLValueTemp(Expr* expr);
-
     /// Execute `func` on a variable with the value of `expr`.
     ///
     /// If `expr` is just a reference to an immutable (e.g., `let`) variable
@@ -2500,17 +2496,6 @@ public:
     /// via a user-definition.
     /// (3) `nullptr` to signify that the case is unhandled and should be handled
     ///
-    /// HLSL only: coerce a vector to a narrower vector or a scalar by keeping its leading
-    /// components (DXC/FXC implicit truncation). Returns false when it does not apply.
-    bool _tryCoerceByHLSLVectorTruncation(
-        CoercionSite site,
-        Type* toType,
-        Expr** outToExpr,
-        QualType fromType,
-        Expr* fromExpr,
-        DiagnosticSink* sink,
-        ConversionCost* outCost);
-
     bool _coerce(
         CoercionSite site,
         Type* toType,

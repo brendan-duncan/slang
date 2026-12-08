@@ -157,17 +157,6 @@ public:
     // a token that we expected, when we exit recovery.
     bool isRecovering = false;
 
-    // Set by `ParseDeclaratorDecl` for an out-of-class member function definition
-    // (`T S::f(...) { }`; "out-of-line" and "out-of-class" both name this form) to the struct `S`
-    // the definition belongs to. Only valid between that call and the `CompleteDecl` in the
-    // enclosing `ParseDeclWithModifiers`, which adds the definition to `S` instead of the
-    // current container and resets it to null.
-    //
-    // Invariant: null between declarations. Producer and consumer communicate through this field
-    // because `ParseDeclaratorDecl` returns the uncompleted declaration; nothing else may parse
-    // a declaration between the two, and no other return path sets it.
-    ContainerDecl* outOfLineMemberContainer = nullptr;
-
     void FillPosition(SyntaxNode* node) { node->loc = tokenReader.peekLoc(); }
 
     void resetLookupScope() { currentLookupScope = currentScope; }
@@ -1686,11 +1675,6 @@ struct NameDeclarator : Declarator
     // valid for a function declaration; `UnwrapDeclarator` diagnoses it for any
     // other declaration kind unless the caller opts in via `allowOperatorName`.
     bool isOperatorName = false;
-
-    // `N` and `S` (outermost first) in an out-of-class member function definition
-    // `T N::S::f(...) { }` (HLSL 2021, C++). Only valid for a function; `ParseDeclaratorDecl`
-    // adds the function definition to `S`.
-    List<NameLoc> qualifiers;
 };
 
 // A declarator that declares a pointer type
@@ -1719,7 +1703,6 @@ struct DeclaratorInfo
 {
     Expr* typeSpec = nullptr;
     NameLoc nameAndLoc;
-    List<NameLoc> qualifiers; // see `NameDeclarator::qualifiers`
     Modifiers semantics;
     Expr* initializer = nullptr;
 };
@@ -2739,17 +2722,6 @@ static RefPtr<Declarator> parseDirectAbstractDeclarator(
             auto nameDeclarator = new NameDeclarator();
             nameDeclarator->flavor = Declarator::Flavor::name;
             nameDeclarator->nameAndLoc = ParseDeclName(parser, &nameDeclarator->isOperatorName);
-            // HLSL 2021 out-of-class member definition: `T S::f(...) { }`.
-            while (parser->getSourceLanguage() == SourceLanguage::HLSL &&
-                   !nameDeclarator->isOperatorName &&
-                   parser->LookAheadToken(TokenType::Scope) &&
-                   parser->LookAheadToken(TokenType::Identifier, 1))
-            {
-                nameDeclarator->qualifiers.add(nameDeclarator->nameAndLoc);
-                parser->ReadToken(TokenType::Scope);
-                nameDeclarator->nameAndLoc =
-                    ParseDeclName(parser, &nameDeclarator->isOperatorName);
-            }
             maybeDiagnoseKeywordUsedAsName(parser, nameDeclarator->nameAndLoc);
             declarator = nameDeclarator;
         }
@@ -2950,16 +2922,6 @@ static void UnwrapDeclarator(
             {
                 auto nameDeclarator = (NameDeclarator*)declarator.Ptr();
                 ioInfo->nameAndLoc = nameDeclarator->nameAndLoc;
-                // Only the function-declaration path passes `allowOperatorName`, and only a
-                // function can be defined out of class, so the flag doubles as "a qualified name
-                // is allowed". A caller that passes it for a non-function must also handle
-                // qualifiers.
-                ioInfo->qualifiers = nameDeclarator->qualifiers;
-                if (nameDeclarator->qualifiers.getCount() && !allowOperatorName)
-                {
-                    parser->sink->diagnose(Diagnostics::OutOfLineMemberNotFunction{
-                        .location = nameDeclarator->qualifiers[0].loc});
-                }
                 if (nameDeclarator->isOperatorName && !allowOperatorName)
                 {
                     parser->sink->diagnose(Diagnostics::OperatorNameOnNonFunction{
@@ -3932,50 +3894,6 @@ static TypeSpec _parseTypeSpec(Parser* parser)
     return typeSpec;
 }
 
-// Resolve the qualifiers `N::S` of an out-of-class member definition `T N::S::f(...) { }` to the
-// already-parsed containers they name, outermost first. The first qualifier is looked up through
-// the enclosing scopes, each later one among the members of the previous container. Only
-// containers parsed before the definition are visible, since the parser has no forward
-// declarations.
-//
-// Returns false after diagnosing the first qualifier that does not name a struct or namespace;
-// `outPath` is then unspecified.
-static bool findOutOfLineMemberContainers(
-    Parser* parser,
-    List<NameLoc> const& qualifiers,
-    List<ContainerDecl*>& outPath)
-{
-    auto findMember = [](ContainerDecl* container, Name* name) -> ContainerDecl*
-    {
-        if (!container)
-            return nullptr;
-        for (auto member : container->getDirectMemberDecls())
-        {
-            if (member->getName() == name && (as<AggTypeDecl>(member) || as<NamespaceDecl>(member)))
-                return as<ContainerDecl>(member);
-        }
-        return nullptr;
-    };
-
-    ContainerDecl* container = nullptr;
-    for (auto scope = parser->currentScope; scope && !container; scope = scope->parent)
-        container = findMember(scope->containerDecl, qualifiers[0].name);
-    for (Index i = 0; i < qualifiers.getCount(); i++)
-    {
-        if (i > 0)
-            container = findMember(container, qualifiers[i].name);
-        if (!container)
-        {
-            parser->sink->diagnose(Diagnostics::OutOfLineMemberContainerNotFound{
-                .name = qualifiers[i].name,
-                .location = qualifiers[i].loc});
-            return false;
-        }
-        outPath.add(container);
-    }
-    return true;
-}
-
 /// Parse a declarator-based declaration, such as `int a = 1, b = a < 2;`.
 ///
 /// A single declaration is returned without being completed, and the caller
@@ -4111,54 +4029,7 @@ static DeclBase* ParseDeclaratorDecl(
                 .location = typeSpec.decl->loc});
         }
 
-        if (declaratorInfo.qualifiers.getCount() == 0)
-            return parseTraditionalFuncDecl(parser, declaratorInfo);
-
-        // Out-of-class member definition `T N::S::f(...) { }`: parse it in the scope of `S`
-        // (so the body sees the members of `S`), and add it to `S`, where it completes the
-        // matching member declaration like an in-class definition would.
-        List<ContainerDecl*> path;
-        if (!findOutOfLineMemberContainers(parser, declaratorInfo.qualifiers, path))
-            return parseTraditionalFuncDecl(parser, declaratorInfo);
-        for (auto container : path)
-            parser->pushLookupScope(container);
-        auto funcDecl = parseTraditionalFuncDecl(parser, declaratorInfo);
-        for (Index i = 0; i < path.getCount(); i++)
-            parser->PopScope();
-        parser->outOfLineMemberContainer = path.getLast();
-
-        // As in C++, the definition does not repeat `static`: take it from the in-class
-        // declaration, or the definition is checked as an instance method (with a mutable `this`
-        // under -fhlsl-methods-mutating-by-default) that does not match the static declaration.
-        Decl* innerDecl = funcDecl;
-        if (auto genericDecl = as<GenericDecl>(funcDecl))
-            innerDecl = genericDecl->inner;
-        // Types are not resolved yet, so match the declaration by name and parameter count, and
-        // copy `static` only when every such declaration agrees on it.
-        auto definition = as<FuncDecl>(innerDecl);
-        if (definition && !definition->hasModifier<HLSLStaticModifier>())
-        {
-            const Index paramCount = definition->getParameters().getCount();
-            bool anyStatic = false;
-            bool anyInstance = false;
-            for (auto member : path.getLast()->getDirectMemberDecls())
-            {
-                auto memberFunc = as<FuncDecl>(member);
-                if (auto memberGeneric = as<GenericDecl>(member))
-                    memberFunc = as<FuncDecl>(memberGeneric->inner);
-                if (!memberFunc || memberFunc == definition ||
-                    memberFunc->getName() != declaratorInfo.nameAndLoc.name ||
-                    memberFunc->getParameters().getCount() != paramCount)
-                    continue;
-                if (memberFunc->hasModifier<HLSLStaticModifier>())
-                    anyStatic = true;
-                else
-                    anyInstance = true;
-            }
-            if (anyStatic && !anyInstance)
-                addModifier(definition, parser->astBuilder->create<HLSLStaticModifier>());
-        }
-        return funcDecl;
+        return parseTraditionalFuncDecl(parser, declaratorInfo);
     }
 
     // Otherwise we are looking at a variable declaration, which could be one in a sequence...
@@ -6601,14 +6472,7 @@ static DeclBase* ParseDeclWithModifiers(
     // completed its members.
     if (auto dd = as<Decl>(decl))
     {
-        // An out-of-class member definition goes into the struct it names.
-        ContainerDecl* targetContainer = containerDecl;
-        if (parser->outOfLineMemberContainer)
-        {
-            targetContainer = parser->outOfLineMemberContainer;
-            parser->outOfLineMemberContainer = nullptr;
-        }
-        CompleteDecl(parser, dd, targetContainer, modifiers, modifierScope);
+        CompleteDecl(parser, dd, containerDecl, modifiers, modifierScope);
     }
     return decl;
 }

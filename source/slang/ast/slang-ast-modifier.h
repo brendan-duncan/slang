@@ -263,19 +263,6 @@ class LocalTempVarModifier : public Modifier
     FIDDLE(...)
 };
 
-// Marks a local temporary that must be lowered to a mutable variable (an HLSL default-mutating
-// method called on a non-l-value receiver mutates a copy).
-//
-// This is distinct from `LocalTempVarModifier`, which only marks a synthesized variable: lowering
-// a `LetExpr` whose decl carries this modifier gives a `Simple` (r-value) initializer storage of
-// its own. Other flavors (e.g. an l-value pointer or address) already denote storage and need no
-// action.
-FIDDLE()
-class MutableLocalTempVarModifier : public Modifier
-{
-    FIDDLE(...)
-};
-
 // Marks a `VarDecl` whose existential type has been opened directly
 // (i.e. `maybeMoveTemp` reused the variable instead of creating a temporary).
 // If the variable is later reassigned, the opened existential type identity

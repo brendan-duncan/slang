@@ -1146,7 +1146,7 @@ meanings of their `CompilerOptionValue` encodings.
 | EnableEffectAnnotations | When set will turn on compatibility mode to parse legacy HLSL effect annotation syntax. `intValue0` specifies a bool value for the setting. |
 | EmitSpirvViaGLSL | When set will emit SPIR-V by emitting GLSL first and then use glslang to produce the final SPIR-V code. `intValue0` specifies a bool value for the setting. |
 | EmitSpirvDirectly | When set will use Slang's direct-to-SPIR-V backend to generate SPIR-V directly from Slang IR. `intValue0` specifies a bool value for the setting. |
-| MinPrecisionAs32Bit | Specifies the `-min-precision-as-32bit` option. When set, the HLSL minimum-precision types (`min16float`, `min10float`, `min16int`, `min16uint`, `min12int`), which Slang otherwise treats as 16-bit types, as well as `half`, `int16_t` and `uint16_t`, are compiled, laid out and reflected as 32-bit types, matching DXC without `-enable-16bit-types`; `half` literals keep 32-bit precision. `intValue0` encodes a bool value for the setting. |
+| MinPrecisionAs32Bit | Specifies the `-min-precision-as-32bit` option. When set, `half`, `int16_t` and `uint16_t` are compiled, laid out and reflected as 32-bit types, as DXC does for the minimum-precision types without `-enable-16bit-types`; `half` literals keep 32-bit precision. `intValue0` encodes a bool value for the setting. |
 | WGSLMinify | Specifies the `-wgsl-minify` option. When set, emitted WGSL uses short internal identifiers and has redundant whitespace removed; entry point names, bindings and locations are unchanged. `intValue0` encodes a bool value for the setting. |
 | InlineAllFunctions | (Experimental) Specifies the `-inline-all-functions` option. When set, every function is inlined into its callers before optimization, except recursive (directly or mutually) functions. `intValue0` encodes a bool value for the setting. |
 | SPIRVCoreGrammarJSON | When set will use the provided SPIR-V grammar file to parse SPIR-V assembly blocks. `stringValue0` specifies a path to the spirv core grammar json file. |
@@ -1263,10 +1263,6 @@ Using any of these parameters with `-Gec` does not allocate mutable storage.
 A type supplied during linking is initially accepted for a mutable temporary when no unsupported storage requirement is known.
 If the linked definition requires unsupported opaque storage or unsized storage, the compiler reports that limitation after linking.
 Uniform parameter temporaries do not change specialization constants or declarations already marked `static`, `const`, or `groupshared`.
-
-### Implicit Vector Truncation in HLSL
-
-For HLSL source only, Slang accepts implicit truncation of a vector to a narrower vector or scalar, for example `float4` to `float3` or `float`, as DXC does. Each such conversion produces warning 30081 (unrecommended implicit conversion). When an `out` or `inout` argument has a narrower vector type than the parameter, the leading components are written back. Slang and GLSL source continue to reject these conversions.
 
 ### Compiler Option ABI Stability
 

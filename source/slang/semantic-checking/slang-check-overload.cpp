@@ -1100,33 +1100,6 @@ ParamDecl* SemanticsVisitor::isReferenceIntoFunctionInputParameter(Expr* inExpr)
     }
 }
 
-
-/// Whether `expr` refers to existing storage (a variable, or a member, element, swizzle or
-/// dereference of one) rather than producing a temporary value.
-static bool _doesExprNameStorage(Expr* expr)
-{
-    for (;;)
-    {
-        if (auto paren = as<ParenExpr>(expr))
-            expr = paren->base;
-        else if (auto member = as<MemberExpr>(expr))
-            expr = member->baseExpression;
-        else if (auto staticMember = as<StaticMemberExpr>(expr))
-            expr = staticMember->baseExpression;
-        else if (auto index = as<IndexExpr>(expr))
-            expr = index->baseExpression;
-        else if (auto swizzle = as<SwizzleExpr>(expr))
-            expr = swizzle->base;
-        else if (auto matrixSwizzle = as<MatrixSwizzleExpr>(expr))
-            expr = matrixSwizzle->base;
-        else
-            break;
-        if (!expr)
-            return true;
-    }
-    return as<VarExpr>(expr) || as<DerefExpr>(expr);
-}
-
 bool SemanticsVisitor::TryCheckOverloadCandidateDirections(
     OverloadResolveContext& context,
     OverloadCandidate const& candidate)
@@ -1149,28 +1122,7 @@ bool SemanticsVisitor::TryCheckOverloadCandidateDirections(
     {
         if (doesParamPassingModeIndicateWritableStorage(thisParamInfo->mode))
         {
-            // An HLSL method is only `inout` on `this` because of -fhlsl-methods-mutating-by-default.
-            // DXC accepts calling such a method on a temporary (e.g. a function result), so call it
-            // on a copy of the temporary instead of rejecting the call. A receiver that names
-            // read-only storage (a cbuffer member, an `in` value) is still an error.
-            //
-            // The predicate is "not marked `[mutating]`", so it relies on the option being the
-            // only reason such a method has a writable `this`. In speculative (non-`ForReal`)
-            // modes the candidate is simply accepted; the temporary is only created once the
-            // overload is chosen. The caller never observes mutations made to the copy.
-            const bool isDefaultMutatingHLSLMethod =
-                getSourceLanguage() == SourceLanguage::HLSL &&
-                getOptionSet().getBoolOption(CompilerOptionName::HLSLMethodsMutatingByDefault) &&
-                !funcDeclRef.getDecl()->hasModifier<MutatingAttribute>();
-            if (context.baseExpr && !context.baseExpr->type.isLeftValue &&
-                isDefaultMutatingHLSLMethod && !_doesExprNameStorage(context.baseExpr))
-            {
-                if (context.mode == OverloadResolveContext::Mode::ForReal)
-                {
-                    context.baseExpr = moveToLValueTemp(context.baseExpr);
-                }
-            }
-            else if (context.baseExpr && !context.baseExpr->type.isLeftValue)
+            if (context.baseExpr && !context.baseExpr->type.isLeftValue)
             {
                 if (context.mode == OverloadResolveContext::Mode::ForReal)
                 {

@@ -1811,82 +1811,6 @@ static bool isMatrixLayoutConversion(Type* toType, Type* fromType)
     return false;
 }
 
-bool SemanticsVisitor::_tryCoerceByHLSLVectorTruncation(
-    CoercionSite site,
-    Type* toType,
-    Expr** outToExpr,
-    QualType fromType,
-    Expr* fromExpr,
-    DiagnosticSink* sink,
-    ConversionCost* outCost)
-{
-    // HLSL (DXC/FXC) implicitly converts a vector to a narrower vector or to a scalar by keeping
-    // its leading components, and warns. Slang does not, so this applies to HLSL source only.
-    if (getSourceLanguage() != SourceLanguage::HLSL)
-        return false;
-
-    auto fromVec = as<VectorExpressionType>(fromType.type);
-    if (!fromVec)
-        return false;
-    auto fromCount = as<ConstantIntVal>(fromVec->getElementCount());
-    if (!fromCount)
-        return false;
-
-    IntegerLiteralValue toCount = 0;
-    if (auto toVec = as<VectorExpressionType>(toType))
-    {
-        auto toCountVal = as<ConstantIntVal>(toVec->getElementCount());
-        if (!toCountVal)
-            return false;
-        toCount = toCountVal->getValue();
-    }
-    else if (as<BasicExpressionType>(toType))
-    {
-        toCount = 1;
-    }
-    if (toCount < 1 || toCount >= fromCount->getValue())
-        return false;
-
-    // Truncate with the source element type, then convert the element type if it differs.
-    auto elementType = fromVec->getElementType();
-    Type* truncatedType = elementType;
-    if (toCount > 1)
-        truncatedType = m_astBuilder->getVectorType(
-            elementType,
-            m_astBuilder->getIntVal(m_astBuilder->getIntType(), toCount));
-
-    ConversionCost elementCost = kConversionCost_None;
-    if (!canCoerce(toType, QualType(truncatedType), nullptr, &elementCost) ||
-        elementCost >= kConversionCost_Explicit)
-        return false;
-
-    if (outCost)
-        *outCost = kConversionCost_VectorTruncate + elementCost;
-    if (!outToExpr)
-        return true;
-
-    if (sink && site != CoercionSite::ExplicitCoercion)
-    {
-        sink->diagnose(Diagnostics::UnrecommendedImplicitConversion{
-            .fromType = fromType.type,
-            .toType = toType,
-            .expr = fromExpr});
-    }
-
-    // The truncation is the swizzle `v.x`, `v.xy` or `v.xyz`, so it is an l-value exactly when
-    // `v` is: like DXC, a wider vector variable can be passed to a narrower `out` or `inout`
-    // parameter, and only its leading components are written back.
-    auto swizzle = m_astBuilder->create<SwizzleExpr>();
-    swizzle->loc = fromExpr->loc;
-    swizzle->base = fromExpr;
-    for (IntegerLiteralValue i = 0; i < toCount; ++i)
-        swizzle->elementIndices.add((uint32_t)i);
-    swizzle->type = QualType(truncatedType);
-    swizzle->type.isLeftValue = fromType.isLeftValue;
-
-    return _coerce(site, toType, outToExpr, swizzle->type, swizzle, sink, nullptr, nullptr);
-}
-
 bool SemanticsVisitor::_coerce(
     CoercionSite site,
     Type* toType,
@@ -1990,12 +1914,6 @@ bool SemanticsVisitor::_coerce(
             *outToExpr = fromExpr;
         if (outCost)
             *outCost = kConversionCost_None;
-        setWitnessOfConversionToBuiltinConversion();
-        return true;
-    }
-
-    if (_tryCoerceByHLSLVectorTruncation(site, toType, outToExpr, fromType, fromExpr, sink, outCost))
-    {
         setWitnessOfConversionToBuiltinConversion();
         return true;
     }

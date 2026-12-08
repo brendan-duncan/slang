@@ -1376,11 +1376,10 @@ typedef uint32_t SlangSizeT;
         // host code, such as a function with the `CudaHost` attribute, fails with this option.
         ValidateWithDownstreamCompiler = 165,
 
-        // `bool`: Compile 16-bit types at 32 bits: the HLSL minimum-precision types (`min16float`,
-        // `min10float`, `min16int`, `min12int`, `min16uint`, which Slang treats as `half`,
-        // `int16_t` and `uint16_t`) and those types themselves. They stay distinct from
-        // `float`/`int`/`uint` for overload resolution and are lowered to 32 bits after linking,
-        // matching HLSL compilers that do not enable native 16-bit types.
+        // `bool`: Compile the 16-bit types `half`, `int16_t` and `uint16_t` at 32 bits. They stay
+        // distinct from `float`/`int`/`uint` for overload resolution and are lowered to 32 bits
+        // after linking, as HLSL compilers that do not enable native 16-bit types do for the
+        // minimum-precision types.
         MinPrecisionAs32Bit = 166,
 
         // `bool`: Minify emitted WGSL: rename non-interface identifiers to short names and drop

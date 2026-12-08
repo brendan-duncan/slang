@@ -7,23 +7,6 @@ public module core;
 typedef half float16_t;
 /// @category scalar_types
 typedef float float32_t;
-
-// HLSL minimum-precision types. As with DXC under `-enable-16bit-types`, they are the 16-bit types,
-// which keeps them distinct from `float`/`int`/`uint` for overload resolution. With
-// `-min-precision-as-32bit` they are lowered back to 32 bits after linking, matching DXC's default.
-// That lowering (`lowerMinPrecisionTypes`) cannot distinguish them from an explicit `half` or
-// `int16_t`, so it demotes all 16-bit types. Type layout and half literals follow the option too
-// (`_getLayoutBaseType`, `IRModule::isMinPrecisionAs32Bit`).
-/// @category scalar_types
-typedef half min16float;
-/// @category scalar_types
-typedef half min10float;
-/// @category scalar_types
-typedef int16_t min16int;
-/// @category scalar_types
-typedef int16_t min12int;
-/// @category scalar_types
-typedef uint16_t min16uint;
 /// @category scalar_types
 typedef double float64_t;
 
@@ -2713,16 +2696,6 @@ static const struct {
     {"uint64_t",    "u64"},
 
     {"bool",        "b"},
-
-    // The `min*` names are typedefs of the 16-bit types above. They only need entries here so the
-    // vector/matrix typedefs (`min16float4`, `min16int3x3`, ...) are generated; the prefix repeats
-    // that of the aliased type. `min10float` and `min12int` have fewer than 16 bits in HLSL and
-    // are approximated by the 16-bit types.
-    {"min16float",  "f16"},
-    {"min10float",  "f16"},
-    {"min16int",    "i16"},
-    {"min12int",    "i16"},
-    {"min16uint",   "u16"},
 };
 
 static const int kTypeCount = sizeof(kTypes) / sizeof(kTypes[0]);

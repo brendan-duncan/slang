@@ -9,8 +9,8 @@ cbuffer Params
     float before;
     half4 color;
     float after;
-    min16int2 ints;
-    min16uint count;
+    int16_t2 ints;
+    uint16_t count;
     half3x3 m;
 };
 
