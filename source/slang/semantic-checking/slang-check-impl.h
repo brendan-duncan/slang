@@ -888,6 +888,46 @@ struct ImplicitCastMethodKey
     }
 };
 
+/// Key for the overload-resolution cache used by `SemanticsVisitor::ResolveInvoke`.
+///
+/// Records everything that resolution reads for a cacheable call: the callee (each candidate
+/// declaration, or the type being constructed), the kind of call expression, and for each
+/// argument its type, whether it is an l-value, and its value if it is an integer literal
+/// (which lowers the conversion cost when the value fits the parameter type).
+struct InvokeResolutionCacheKey
+{
+    ShortList<UInt64, 16> words;
+
+    HashCode getHashCode() const
+    {
+        HashCode hash = 0;
+        for (Index i = 0; i < words.getCount(); i++)
+            hash = combineHash(hash, Slang::getHashCode(words[i]));
+        return hash;
+    }
+    bool operator==(const InvokeResolutionCacheKey& other) const
+    {
+        if (words.getCount() != other.words.getCount())
+            return false;
+        for (Index i = 0; i < words.getCount(); i++)
+        {
+            if (words[i] != other.words[i])
+                return false;
+        }
+        return true;
+    }
+};
+
+/// The candidate that overload resolution selected for an `InvokeResolutionCacheKey`.
+struct InvokeResolutionCacheEntry
+{
+    OverloadCandidate candidate;
+
+    /// Value of `SharedSemanticsContext::m_extensionGeneration` when the entry was made. A
+    /// newly registered extension can add constructors, so older entries are not reused.
+    UInt extensionGeneration = 0;
+};
+
 /// Used to track offsets for atomic counter storage qualifiers.
 struct GLSLBindingOffsetTracker
 {
@@ -1251,6 +1291,25 @@ public:
         m_mapTypePairToImplicitCastMethod[key] = candidate;
     }
 
+    /// Returns the cached overload-resolution result for `key`, or null if there is none or it
+    /// predates the most recently registered extension.
+    InvokeResolutionCacheEntry* tryGetInvokeResolution(const InvokeResolutionCacheKey& key)
+    {
+        auto entry = m_invokeResolutionCache.tryGetValue(key);
+        if (!entry || entry->extensionGeneration != m_extensionGeneration)
+            return nullptr;
+        return entry;
+    }
+    void cacheInvokeResolution(
+        const InvokeResolutionCacheKey& key,
+        const OverloadCandidate& candidate)
+    {
+        InvokeResolutionCacheEntry entry;
+        entry.candidate = candidate;
+        entry.extensionGeneration = m_extensionGeneration;
+        m_invokeResolutionCache[key] = entry;
+    }
+
     bool* isCStyleType(Type* type) { return m_isCStyleTypeCache.tryGetValue(type); }
 
     void cacheCStyleType(Type* type, bool isCStyle)
@@ -1451,6 +1510,9 @@ private:
     Dictionary<SpecializeInterfaceInheritanceWitnessKey, SubtypeWitness*>
         m_specializeInterfaceInheritanceWitnessCache;
     Dictionary<ImplicitCastMethodKey, ImplicitCastMethod> m_mapTypePairToImplicitCastMethod;
+    Dictionary<InvokeResolutionCacheKey, InvokeResolutionCacheEntry> m_invokeResolutionCache;
+    /// Incremented each time an extension is registered (see `bumpDeclExtensionEpoch`).
+    UInt m_extensionGeneration = 0;
     Dictionary<Type*, bool> m_isCStyleTypeCache;
     Dictionary<Decl*, UInt> m_mapDeclToExtensionEpoch;
     UInt m_nextInheritanceInfoCacheGeneration = 1;

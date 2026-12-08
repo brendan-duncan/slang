@@ -3594,6 +3594,94 @@ bool SemanticsVisitor::findBinaryOperatorForCompoundAssignment(
     return true;
 }
 
+/// Builds the key under which the outcome of overload resolution for the call `expr` can be
+/// cached, or returns false if the call is not cacheable.
+///
+/// A call is cacheable only when the key determines the outcome:
+/// - Every candidate is a core-module declaration reached without a base expression or lookup
+///   breadcrumbs. Overload resolution also consults the calling scope, for visibility and to rank
+///   candidates by scope, and for such candidates the answer is the same from any scope in the
+///   module. A constructor call on a core-module type also qualifies; its constructors can come
+///   from extensions, which the entry's extension generation accounts for.
+/// - Every argument is an ordinary value. Resolution reads only its type, its l-value and
+///   read/write qualifiers, and, for an integer literal, its value. Arguments that resolution
+///   inspects further (overloaded names, initializer lists, lambdas, opened existentials, packs)
+///   make the call uncacheable.
+static bool _tryGetInvokeResolutionCacheKey(
+    InvokeExpr* expr,
+    Expr* funcExpr,
+    Expr* baseExpr,
+    InvokeResolutionCacheKey& outKey)
+{
+    if (baseExpr)
+        return false;
+    while (auto parenExpr = as<ParenExpr>(funcExpr))
+        funcExpr = parenExpr->base;
+
+    auto& words = outKey.words;
+    words.add(UInt64(expr->astNodeType));
+
+    auto addCandidate = [&](LookupResultItem const& item) -> bool
+    {
+        auto decl = item.declRef.getDecl();
+        if (item.breadcrumbs || !decl || !isFromCoreModule(decl))
+            return false;
+        words.add(UInt64(reinterpret_cast<uintptr_t>(item.declRef.declRefBase)));
+        return true;
+    };
+
+    if (auto overloadedExpr = as<OverloadedExpr>(funcExpr))
+    {
+        if (overloadedExpr->base)
+            return false;
+        for (auto& item : overloadedExpr->lookupResult2)
+        {
+            if (!addCandidate(item))
+                return false;
+        }
+    }
+    else if (auto varExpr = as<VarExpr>(funcExpr))
+    {
+        if (!addCandidate(LookupResultItem(varExpr->declRef)))
+            return false;
+    }
+    else
+    {
+        return false;
+    }
+
+    // Separates the callee from the arguments.
+    words.add(~UInt64(0));
+
+    for (auto arg : expr->arguments)
+    {
+        if (!arg || as<OverloadedExpr>(arg) || as<OverloadedExpr2>(arg) ||
+            as<InitializerListExpr>(arg) || as<LambdaExpr>(arg) ||
+            as<ExtractExistentialValueExpr>(arg))
+            return false;
+        auto type = arg->type.type;
+        if (!type || as<ErrorType>(type) || as<TypeType>(type) || as<InitializerListType>(type) ||
+            isPackType(type))
+            return false;
+        words.add(UInt64(reinterpret_cast<uintptr_t>(type)));
+
+        UInt64 flags = 0;
+        if (arg->type.isLeftValue)
+            flags |= 1;
+        if (arg->type.hasReadOnlyOnTarget)
+            flags |= 2;
+        if (arg->type.isWriteOnly)
+            flags |= 4;
+        auto literal = as<IntegerLiteralExpr>(arg);
+        if (literal)
+            flags |= 8;
+        words.add(flags);
+        if (literal)
+            words.add(UInt64(literal->value));
+    }
+    return true;
+}
+
 Expr* SemanticsVisitor::ResolveInvoke(InvokeExpr* expr)
 {
     OverloadResolveContext context;
@@ -3701,7 +3789,34 @@ Expr* SemanticsVisitor::ResolveInvoke(InvokeExpr* expr)
     }
     if (!context.bestCandidate && !typeOverloadChecked)
     {
-        AddOverloadCandidates(funcExpr, context);
+        // Calls with the same callee and argument types recur many times in a module (every
+        // `float3(...)` or `max(a, b)` on the same types). Reuse the candidate an earlier call
+        // selected; `CompleteOverloadCandidate` below still checks it against this call's
+        // arguments and reports its diagnostics, so only the search over candidates is skipped.
+        InvokeResolutionCacheKey cacheKey;
+        bool isCacheable =
+            _tryGetInvokeResolutionCacheKey(expr, funcExpr, context.baseExpr, cacheKey);
+        if (isCacheable)
+        {
+            if (auto cached = getShared()->tryGetInvokeResolution(cacheKey))
+            {
+                context.bestCandidateStorage = cached->candidate;
+                context.bestCandidate = &context.bestCandidateStorage;
+            }
+        }
+        if (!context.bestCandidate)
+        {
+            AddOverloadCandidates(funcExpr, context);
+
+            // Cache only an unambiguous, applicable result: an ambiguity resolved by the legacy
+            // fallback below comes with a warning that a cache hit would not repeat.
+            if (isCacheable && context.bestCandidate && context.bestCandidates.getCount() == 0 &&
+                context.bestCandidate->status == OverloadCandidate::Status::Applicable &&
+                context.bestCandidate->flavor != OverloadCandidate::Flavor::Expr)
+            {
+                getShared()->cacheInvokeResolution(cacheKey, *context.bestCandidate);
+            }
+        }
     }
 
     tryResolveOverloadUsingLegacyGenericParameterCountFallback(context, expr->loc, getSink());

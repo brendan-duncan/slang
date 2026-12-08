@@ -25,6 +25,7 @@ void SharedSemanticsContext::bumpDeclExtensionEpoch(Decl* decl)
         return;
 
     m_mapDeclToExtensionEpoch[decl] = getDeclExtensionEpoch(decl) + 1;
+    m_extensionGeneration++;
 }
 
 bool SharedSemanticsContext::_isInheritanceInfoCacheEntryUpToDate(
