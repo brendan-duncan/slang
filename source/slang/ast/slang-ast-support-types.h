@@ -735,7 +735,15 @@ FIDDLE() namespace Slang
         void* createInstanceImpl(ASTBuilder* astBuilder) const;
         void destructInstanceImpl(void* instance) const;
 
-        bool isSubClassOf(SyntaxClassBase const& super) const;
+        /// Subclasses of a class have tags in `[firstTag, firstTag + tagCount)`. Defined here so
+        /// that the many casts the front end performs compile to an inline range test.
+        bool isSubClassOf(SyntaxClassBase const& super) const
+        {
+            if (!_info || !super._info)
+                return false;
+            return unsigned((int)_info->firstTag - (int)super._info->firstTag) <
+                   unsigned(super._info->tagCount);
+        }
 
         typedef SyntaxClassInfo Info;
 

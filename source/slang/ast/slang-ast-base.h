@@ -61,28 +61,38 @@ private:
 
 // Casting of NodeBase
 
+/// True if `node` is a `T` (or a subclass of it). Equivalent to
+/// `node->getClass().isSubClassOf<T>()`, but tests the node's tag directly: a node's own
+/// `SyntaxClassInfo::firstTag` is its `astNodeType`, so no class-info lookup is needed.
+template<typename T>
+SLANG_FORCE_INLINE bool isNodeOfClass(const NodeBase* node)
+{
+    return unsigned(int(node->astNodeType) - int(T::kSyntaxClassInfo.firstTag)) <
+           unsigned(T::kSyntaxClassInfo.tagCount);
+}
+
 template<typename T>
 SLANG_FORCE_INLINE T* dynamicCast(NodeBase* node)
 {
-    return (node && node->getClass().isSubClassOf<T>()) ? static_cast<T*>(node) : nullptr;
+    return (node && isNodeOfClass<T>(node)) ? static_cast<T*>(node) : nullptr;
 }
 
 template<typename T>
 SLANG_FORCE_INLINE const T* dynamicCast(const NodeBase* node)
 {
-    return (node && node->getClass().isSubClassOf<T>()) ? static_cast<const T*>(node) : nullptr;
+    return (node && isNodeOfClass<T>(node)) ? static_cast<const T*>(node) : nullptr;
 }
 
 template<typename T>
 SLANG_FORCE_INLINE T* as(NodeBase* node)
 {
-    return (node && node->getClass().isSubClassOf<T>()) ? static_cast<T*>(node) : nullptr;
+    return (node && isNodeOfClass<T>(node)) ? static_cast<T*>(node) : nullptr;
 }
 
 template<typename T>
 SLANG_FORCE_INLINE const T* as(const NodeBase* node)
 {
-    return (node && node->getClass().isSubClassOf<T>()) ? static_cast<const T*>(node) : nullptr;
+    return (node && isNodeOfClass<T>(node)) ? static_cast<const T*>(node) : nullptr;
 }
 
 // Because DeclRefBase is now a `Val`, we prevent casting it directly into other nodes
