@@ -960,6 +960,11 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Reciprocates (multiplicatively inverts) SV_Position.w after reading from stage input. "
          "For use in fragment shaders only."},
+        {OptionKind::VulkanDxcVertexInstanceID,
+         "-fvk-dxc-vertex-instance-id",
+         nullptr,
+         "Map SV_VertexID and SV_InstanceID to VertexIndex and InstanceIndex as DXC does, so they "
+         "include the draw's base vertex and base instance and need no DrawParameters capability."},
         {OptionKind::VulkanUseEntryPointName,
          "-fvk-use-entrypoint-name",
          nullptr,
@@ -3534,6 +3539,7 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
         case OptionKind::DisableCBufferLookupSkip:
         case OptionKind::DisableOverloadResolutionCache:
         case OptionKind::PreserveShaderParameterNames:
+        case OptionKind::VulkanDxcVertexInstanceID:
         case OptionKind::EnableExperimentalDynamicDispatch:
         case OptionKind::EmitIr:
         case OptionKind::DumpIntermediates:

@@ -17049,7 +17049,21 @@ RefPtr<IRModule> TargetProgram::createIRModuleForLayout(DiagnosticSink* sink)
         SLANG_RELEASE_ASSERT(entryPointLayout->inferredCapabilityRequirements);
         CapabilitySet set{entryPointLayout->inferredCapabilityRequirements};
         lowerEntryPointShader64BitIndexingRequirement(builder, irFunc, set);
-        for (auto atomSet : set.getAtomSets())
+
+        // The inferred requirements keep the alternatives for every stage an operation supports.
+        // Only those for the entry point's own stage apply to it: a fragment shader that uses
+        // derivatives must not take the SPIR-V 1.4 their ray tracing and mesh alternatives need.
+        CapabilitySet stageSet = set;
+        const Stage stage = entryPointLayout->profile.getStage();
+        if (stage != Stage::Unknown)
+        {
+            auto stageAtom = getAtomFromStage(stage);
+            CapabilitySet projected = set;
+            projected.join(CapabilitySet((CapabilityName)stageAtom));
+            if (!projected.isEmpty() && !projected.isInvalid())
+                stageSet = projected;
+        }
+        for (auto atomSet : stageSet.getAtomSets())
         {
             for (auto atomVal : atomSet)
             {

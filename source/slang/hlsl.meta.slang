@@ -11121,6 +11121,17 @@ T __vectorDotImpl(vector<T, N> x, vector<T, N> y)
         else
             return __vectorDotFallback(x, y);
     case spirv:
+        // SPIR-V 1.3 targets Vulkan 1.1, where SPV_KHR_integer_dot_product is rarely available;
+        // integer vectors use the scalar fallback there, as DXC always does.
+        if (__isFloat<T>())
+        {
+            return spirv_asm {
+                OpDot $$T result $x $y
+            };
+        }
+        else
+            return __vectorDotFallback(x, y);
+    case _spirv_1_4:
         if (__isFloat<T>())
         {
             return spirv_asm {
@@ -11212,6 +11223,9 @@ T dot(vector<T, N> x, vector<T, N> y)
     case hlsl: __intrinsic_asm "dot";
     case wgsl: __intrinsic_asm "dot";
     case spirv:
+        // See __vectorDotImpl: no SPV_KHR_integer_dot_product below SPIR-V 1.4.
+        return __vectorDotFallback(x, y);
+    case _spirv_1_4:
     {
         spirv_asm
         {

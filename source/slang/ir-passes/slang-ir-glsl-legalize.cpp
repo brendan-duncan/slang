@@ -318,6 +318,10 @@ struct GLSLLegalizationContext
     IRFunc* entryPointFunc;
     Dictionary<IRTargetBuiltinVarName, IRInst*> builtinVarMap;
 
+    // SV_VertexID and SV_InstanceID map straight to VertexIndex and InstanceIndex, as in DXC,
+    // without subtracting BaseVertex and BaseInstance (-fvk-dxc-vertex-instance-id).
+    bool dxcVertexInstanceID = false;
+
     /// This dictionary stores all bindings of 'VaryingIn/VaryingOut'. We assume 'space' is 0.
     Dictionary<LayoutResourceKind, UIntSet> usedBindingIndex;
 
@@ -4901,9 +4905,11 @@ void legalizeTargetBuiltinVar(GLSLLegalizationContext& context)
             auto instanceIndex = getOrCreateBuiltinVar(
                 IRTargetBuiltinVarName::SpvInstanceIndex,
                 varInst->getDataType());
-            auto baseInstance = getOrCreateBuiltinVar(
-                IRTargetBuiltinVarName::SpvBaseInstance,
-                varInst->getDataType());
+            auto baseInstance = context.dxcVertexInstanceID
+                ? nullptr
+                : getOrCreateBuiltinVar(
+                      IRTargetBuiltinVarName::SpvBaseInstance,
+                      varInst->getDataType());
             traverseUses(
                 varInst,
                 [&](IRUse* use)
@@ -4913,6 +4919,11 @@ void legalizeTargetBuiltinVar(GLSLLegalizationContext& context)
                     {
                         IRBuilder builder(use->getUser());
                         builder.setInsertBefore(use->getUser());
+                        if (context.dxcVertexInstanceID)
+                        {
+                            user->replaceUsesWith(builder.emitLoad(instanceIndex));
+                            return;
+                        }
                         auto sub = builder.emitSub(
                             tryGetPointedToType(&builder, varInst->getDataType()),
                             builder.emitLoad(instanceIndex),
@@ -4934,9 +4945,11 @@ void legalizeTargetBuiltinVar(GLSLLegalizationContext& context)
             auto vertexIndex = getOrCreateBuiltinVar(
                 IRTargetBuiltinVarName::SpvVertexIndex,
                 varInst->getDataType());
-            auto baseVertex = getOrCreateBuiltinVar(
-                IRTargetBuiltinVarName::SpvBaseVertex,
-                varInst->getDataType());
+            auto baseVertex = context.dxcVertexInstanceID
+                ? nullptr
+                : getOrCreateBuiltinVar(
+                      IRTargetBuiltinVarName::SpvBaseVertex,
+                      varInst->getDataType());
             traverseUses(
                 varInst,
                 [&](IRUse* use)
@@ -4946,6 +4959,11 @@ void legalizeTargetBuiltinVar(GLSLLegalizationContext& context)
                     {
                         IRBuilder builder(use->getUser());
                         builder.setInsertBefore(use->getUser());
+                        if (context.dxcVertexInstanceID)
+                        {
+                            user->replaceUsesWith(builder.emitLoad(vertexIndex));
+                            return;
+                        }
                         auto sub = builder.emitSub(
                             tryGetPointedToType(&builder, varInst->getDataType()),
                             builder.emitLoad(vertexIndex),
@@ -4986,6 +5004,8 @@ void legalizeEntryPointForGLSL(
     context.stage = stage;
     context.entryPointFunc = func;
     context.sink = codeGenContext->getSink();
+    context.dxcVertexInstanceID = codeGenContext->getTargetProgram()->getOptionSet().getBoolOption(
+        CompilerOptionName::VulkanDxcVertexInstanceID);
     context.glslExtensionTracker = glslExtensionTracker;
 
     // We require that the entry-point function has no calls,

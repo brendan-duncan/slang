@@ -384,6 +384,7 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::DisableCBufferLookupSkip:
         case CompilerOptionName::DisableOverloadResolutionCache:
         case CompilerOptionName::PreserveShaderParameterNames:
+        case CompilerOptionName::VulkanDxcVertexInstanceID:
         case CompilerOptionName::TrackLiveness:
         case CompilerOptionName::LoopInversion:
         case CompilerOptionName::AllowGLSL:

@@ -1429,6 +1429,11 @@ typedef uint32_t SlangSizeT;
         // reflection of the downstream compiler's output reports the source names.
         PreserveShaderParameterNames = 176,
 
+        // `bool`: For SPIR-V, map SV_VertexID and SV_InstanceID straight to VertexIndex and
+        // InstanceIndex, as DXC does, instead of subtracting BaseVertex and BaseInstance (which
+        // needs the DrawParameters capability).
+        VulkanDxcVertexInstanceID = 177,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,
