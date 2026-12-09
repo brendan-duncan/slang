@@ -253,7 +253,8 @@ IRUse* IRInst::getOperands()
 
 IRDecoration* IRInst::findDecorationImpl(IROp decorationOp)
 {
-    for (auto dd : getDecorations())
+    // See `findDecoration`: walking directly avoids a first walk to the last decoration.
+    for (auto dd = getFirstDecoration(); dd; dd = dd->getNextDecoration())
     {
         if (dd->getOp() == decorationOp)
             return dd;

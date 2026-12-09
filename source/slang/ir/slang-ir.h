@@ -17,6 +17,7 @@
 
 #include <functional>
 #include <mutex>
+#include <type_traits>
 
 //
 #include "ir/slang-ir.h.fiddle"
@@ -869,7 +870,12 @@ SourceLoc const& getDiagnosticPos(IRInst* inst);
 template<typename T>
 T* IRInst::findDecoration()
 {
-    for (auto decoration : getDecorations())
+    // Walk the decorations directly: `getDecorations()` would first walk to the last one to bound
+    // the list, even when the match is the first. `IRDecoration` is incomplete here, so name it
+    // through a type that depends on `T`; it is complete where this is instantiated.
+    using Decoration = std::conditional_t<sizeof(T) != 0, IRDecoration, void>;
+    for (Decoration* decoration = getFirstDecoration(); decoration;
+         decoration = decoration->getNextDecoration())
     {
         if (auto match = as<T>(decoration))
             return match;

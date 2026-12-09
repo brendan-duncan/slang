@@ -143,6 +143,7 @@ public:
 
 bool propagateFuncPropertiesImpl(
     IRModule* module,
+    List<IRFunc*> const& funcs,
     FuncPropertyPropagationContext* context,
     List<IRFunc*>* outChangedFuncs)
 {
@@ -189,34 +190,18 @@ bool propagateFuncPropertiesImpl(
         workListSet.clear();
 
         // Add side effect free functions and their transitive callers to work list.
-        for (auto inst : module->getGlobalInsts())
+        for (auto func : funcs)
         {
-            auto genericInst = as<IRGeneric>(inst);
-            if (genericInst)
+            if (context->isInitialFunc(func))
             {
-                inst = findGenericReturnVal(genericInst);
-            }
-            if (auto func = as<IRFunc>(inst))
-            {
-                if (context->isInitialFunc(func))
-                {
-                    addCallersToWorkList(func);
-                }
+                addCallersToWorkList(func);
             }
         }
 
         // Add remaining functions to work list.
-        for (auto inst : module->getGlobalInsts())
+        for (auto func : funcs)
         {
-            auto genericInst = as<IRGeneric>(inst);
-            if (genericInst)
-            {
-                inst = findGenericReturnVal(genericInst);
-            }
-            if (auto func = as<IRFunc>(inst))
-            {
-                addToWorkList(func);
-            }
+            addToWorkList(func);
         }
 
         IRBuilder builder(module);
@@ -332,11 +317,23 @@ public:
 
 bool propagateFuncProperties(IRModule* module, List<IRFunc*>* outChangedFuncs)
 {
+    // The module's functions, including those in generics. Propagation only adds decorations, so
+    // the list stays valid for both passes and every round; collecting it once avoids walking all
+    // of the module's global instructions (types, constants, specializations) each time.
+    List<IRFunc*> funcs;
+    for (auto inst : module->getGlobalInsts())
+    {
+        if (auto genericInst = as<IRGeneric>(inst))
+            inst = findGenericReturnVal(genericInst);
+        if (auto func = as<IRFunc>(inst))
+            funcs.add(func);
+    }
+
     ReadNoneFuncPropertyPropagationContext readNoneContext;
-    bool changed = propagateFuncPropertiesImpl(module, &readNoneContext, outChangedFuncs);
+    bool changed = propagateFuncPropertiesImpl(module, funcs, &readNoneContext, outChangedFuncs);
 
     NoSideEffectFuncPropertyPropagationContext noSideEffectContext;
-    changed |= propagateFuncPropertiesImpl(module, &noSideEffectContext, outChangedFuncs);
+    changed |= propagateFuncPropertiesImpl(module, funcs, &noSideEffectContext, outChangedFuncs);
 
     return changed;
 }
