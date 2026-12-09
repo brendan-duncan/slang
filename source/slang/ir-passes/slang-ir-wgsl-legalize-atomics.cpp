@@ -60,7 +60,7 @@ static bool isAtomicOp(IROp op)
     }
 }
 
-static bool isAddressInst(IRInst* inst)
+static bool isAtomicAccessChainInst(IRInst* inst)
 {
     switch (inst->getOp())
     {
@@ -293,7 +293,7 @@ struct WGSLAtomicsContext
     // Walks an atomic operation's pointer back to the global it addresses.
     IRInst* findRoot(IRInst* ptr)
     {
-        while (ptr && isAddressInst(ptr))
+        while (ptr && isAtomicAccessChainInst(ptr))
             ptr = ptr->getOperand(0);
         if (as<IRGlobalVar>(ptr) || as<IRGlobalParam>(ptr))
             return ptr;
