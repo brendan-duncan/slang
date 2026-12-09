@@ -4490,9 +4490,10 @@ static Decl* ParseBufferBlockDecl(
         transparentModifier->next = bufferVarDecl->modifiers.first;
         bufferVarDecl->modifiers.first = transparentModifier;
 
-        addModifier(
-            bufferVarDecl,
-            parser->astBuilder->create<ImplicitParameterGroupVariableModifier>());
+        auto groupVariableModifier =
+            parser->astBuilder->create<ImplicitParameterGroupVariableModifier>();
+        groupVariableModifier->elementTypeDecl = bufferDataTypeDecl;
+        addModifier(bufferVarDecl, groupVariableModifier);
         addModifier(
             bufferDataTypeDecl,
             parser->astBuilder->create<ImplicitParameterGroupElementTypeModifier>());

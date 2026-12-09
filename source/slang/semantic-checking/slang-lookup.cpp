@@ -195,9 +195,13 @@ static bool _isUncheckedLocalVar(const Decl* decl)
 /// block's body.
 ///
 /// Lookups made while parsing have no semantics context. They matter as much: the parser looks up
-/// the first identifier of every statement to see whether it names a syntax declaration. Without a
-/// semantics context the full search does not consider extensions either, so the extension check
+/// identifiers in statements and expressions to see whether they name a syntax declaration. Without
+/// a semantics context the full search does not consider extensions either, so the extension check
 /// is only needed when there is one.
+///
+/// This runs for every such variable on every lookup that reaches its scope, so it reads the struct
+/// from the variable's modifier rather than from its type, and tests for the name first: a struct
+/// that has a member of that name settles the question with one dictionary lookup.
 static bool _transparentMemberCannotProvideName(
     Decl* transparentMemberDecl,
     Name* name,
@@ -206,25 +210,28 @@ static bool _transparentMemberCannotProvideName(
     if (request.isCompletionRequest())
         return false;
     auto varDecl = as<VarDeclBase>(transparentMemberDecl);
-    if (!varDecl || !varDecl->hasModifier<ImplicitParameterGroupVariableModifier>())
+    if (!varDecl)
+        return false;
+    auto groupModifier = varDecl->findModifier<ImplicitParameterGroupVariableModifier>();
+    if (!groupModifier)
+        return false;
+    auto structDecl = groupModifier->elementTypeDecl;
+    if (!structDecl)
+        return false;
+    auto membersOfName = structDecl->getDirectMemberDeclsOfName(name);
+    if (membersOfName.begin() != membersOfName.end())
         return false;
     // `ConstantBuffer<T>` and `TextureBuffer<T>` declare no members and have no extensions.
-    auto groupType = as<UniformParameterGroupType>(varDecl->type.type);
+    auto groupType = varDecl->type.type;
     if (!as<ConstantBufferType>(groupType) && !as<TextureBufferType>(groupType))
-        return false;
-    auto elementType = as<DeclRefType>(groupType->getElementType());
-    if (!elementType)
-        return false;
-    auto structDecl = as<StructDecl>(elementType->getDeclRef().getDecl());
-    if (!structDecl || !structDecl->hasModifier<ImplicitParameterGroupElementTypeModifier>())
         return false;
     if (structDecl->getTransparentDirectMemberDecls().getCount() != 0)
         return false;
     if (request.semantics &&
-        getCandidateExtensions(elementType->getDeclRef(), request.semantics).getCount() != 0)
+        request.semantics->getShared()->getCandidateExtensionsForTypeDecl(structDecl).getCount() !=
+            0)
         return false;
-    auto membersOfName = structDecl->getDirectMemberDeclsOfName(name);
-    return !(membersOfName.begin() != membersOfName.end());
+    return true;
 }
 
 /// Look up direct members (those declared in `containerDeclRef` itself, as well

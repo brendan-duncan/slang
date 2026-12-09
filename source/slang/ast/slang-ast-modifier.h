@@ -531,6 +531,11 @@ FIDDLE()
 class ImplicitParameterGroupVariableModifier : public Modifier
 {
     FIDDLE(...)
+
+    // The struct generated from the block's members, which is the element type of the variable's
+    // `ConstantBuffer`/`TextureBuffer` type. Lets name lookup reach the members without resolving
+    // that type.
+    FIDDLE() StructDecl* elementTypeDecl = nullptr;
 };
 
 
