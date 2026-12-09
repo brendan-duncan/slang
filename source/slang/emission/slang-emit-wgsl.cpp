@@ -1326,7 +1326,7 @@ void WGSLSourceEmitter::emitSimpleValueImpl(IRInst* inst)
                     {
                         // A suffixed literal is shorter; a negative value keeps the conversion,
                         // since `-2147483648i` is out of range and `-` could join a preceding `-`.
-                        if (int32_t(litInst->value.intVal) >= 0)
+                        if (shouldEmitCompactWGSL() && int32_t(litInst->value.intVal) >= 0)
                         {
                             m_writer->emit(int32_t(litInst->value.intVal));
                             m_writer->emit("i");
@@ -1339,8 +1339,15 @@ void WGSLSourceEmitter::emitSimpleValueImpl(IRInst* inst)
                     }
                 case BaseType::UInt:
                     {
+                        if (shouldEmitCompactWGSL())
+                        {
+                            m_writer->emit(UInt(uint32_t(litInst->value.intVal)));
+                            m_writer->emit("u");
+                            break;
+                        }
+                        m_writer->emit("u32(");
                         m_writer->emit(UInt(uint32_t(litInst->value.intVal)));
-                        m_writer->emit("u");
+                        m_writer->emit(")");
                         break;
                     }
                 case BaseType::Int64:

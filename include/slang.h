@@ -1412,6 +1412,18 @@ typedef uint32_t SlangSizeT;
         // `int`: Number of spaces per indentation level in emitted source code (default 4).
         IndentWidth = 172,
 
+        // `bool`: Write WGSL without the size-saving forms (`5u`/`5i` literals, parentheses omitted
+        // around intrinsic arguments that cannot need them, identity swizzles elided).
+        DisableWGSLCompactSyntax = 173,
+
+        // `bool`: Search HLSL `cbuffer`/`tbuffer` variables in every lookup, instead of skipping
+        // those whose block has no member of the name. Compile-time only; output is unchanged.
+        DisableCBufferLookupSkip = 174,
+
+        // `bool`: Resolve every call from scratch, instead of reusing the overload selected for an
+        // earlier call with the same core-module callee and argument types. Compile-time only.
+        DisableOverloadResolutionCache = 175,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,

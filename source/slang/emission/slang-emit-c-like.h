@@ -283,6 +283,17 @@ public:
     Linkage* getLinkage() { return m_codeGenContext->getLinkage(); }
     ComponentType* getProgram() { return m_codeGenContext->getProgram(); }
     TargetProgram* getTargetProgram() { return m_codeGenContext->getTargetProgram(); }
+
+    /// True when writing WGSL in its shorter forms (suffixed integer literals, fewer redundant
+    /// parentheses, elided identity swizzles), which `-disable-wgsl-compact-syntax` turns off.
+    bool shouldEmitCompactWGSL()
+    {
+        if (m_compactWGSL < 0)
+            m_compactWGSL = m_target == CodeGenTarget::WGSL &&
+                            !getTargetProgram()->getOptionSet().getBoolOption(
+                                CompilerOptionName::DisableWGSLCompactSyntax);
+        return m_compactWGSL != 0;
+    }
     //
     // Types
     //
@@ -833,6 +844,8 @@ protected:
 
     // The target language we want to generate code for
     CodeGenTarget m_target;
+    // Cached result of `shouldEmitCompactWGSL`; -1 until first asked.
+    int m_compactWGSL = -1;
 
     // Source language (based on the more nuanced m_target)
     SourceLanguage m_sourceLanguage;

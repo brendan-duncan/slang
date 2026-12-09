@@ -3795,6 +3795,7 @@ Expr* SemanticsVisitor::ResolveInvoke(InvokeExpr* expr)
         // arguments and reports its diagnostics, so only the search over candidates is skipped.
         InvokeResolutionCacheKey cacheKey;
         bool isCacheable =
+            !getOptionSet().getBoolOption(CompilerOptionName::DisableOverloadResolutionCache) &&
             _tryGetInvokeResolutionCacheKey(expr, funcExpr, context.baseExpr, cacheKey);
         if (isCacheable)
         {

@@ -1331,6 +1331,21 @@ void initCommandOptions(CommandOptions& options)
          "-indent-width",
          "-indent-width <N>",
          "Number of spaces per indentation level in emitted source code (default 4)."},
+        {OptionKind::DisableWGSLCompactSyntax,
+         "-disable-wgsl-compact-syntax",
+         nullptr,
+         "Write WGSL without its size-saving forms: suffixed integer literals, omitted redundant "
+         "parentheses, and elided identity swizzles."},
+        {OptionKind::DisableCBufferLookupSkip,
+         "-disable-cbuffer-lookup-skip",
+         nullptr,
+         "Search every cbuffer/tbuffer in name lookup, rather than skipping those whose block has "
+         "no member of the name. Affects compile time only."},
+        {OptionKind::DisableOverloadResolutionCache,
+         "-disable-overload-resolution-cache",
+         nullptr,
+         "Resolve every call from scratch rather than reusing the overload chosen for an earlier "
+         "call with the same core-module callee and argument types. Affects compile time only."},
         {OptionKind::HLSLMethodsMutatingByDefault,
          "-fhlsl-methods-mutating-by-default",
          nullptr,
@@ -3509,6 +3524,9 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
         case OptionKind::WGSLMinify:
         case OptionKind::InlineAllFunctions:
         case OptionKind::PropagateConstantArguments:
+        case OptionKind::DisableWGSLCompactSyntax:
+        case OptionKind::DisableCBufferLookupSkip:
+        case OptionKind::DisableOverloadResolutionCache:
         case OptionKind::EnableExperimentalDynamicDispatch:
         case OptionKind::EmitIr:
         case OptionKind::DumpIntermediates:

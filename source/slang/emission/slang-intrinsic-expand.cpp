@@ -158,7 +158,7 @@ void IntrinsicExpandContext::emit(
 
     // If it returns void -> then we don't need parenthesis
     // For WGSL, only parenthesize what may need it: a call-shaped expansion is already postfix.
-    m_omitRedundantParens = m_emitter->getTarget() == CodeGenTarget::WGSL;
+    m_omitRedundantParens = m_emitter->shouldEmitCompactWGSL();
     if (as<IRVoidType>(returnType) == nullptr &&
         !(m_omitRedundantParens && _isCallShapedIntrinsic(intrinsicText)))
     {

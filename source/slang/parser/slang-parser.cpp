@@ -4492,7 +4492,10 @@ static Decl* ParseBufferBlockDecl(
 
         auto groupVariableModifier =
             parser->astBuilder->create<ImplicitParameterGroupVariableModifier>();
-        groupVariableModifier->elementTypeDecl = bufferDataTypeDecl;
+        // Name lookup skips the variable when this struct lacks the name; leaving it unset
+        // turns that off.
+        if (!parser->options.optionSet.getBoolOption(CompilerOptionName::DisableCBufferLookupSkip))
+            groupVariableModifier->elementTypeDecl = bufferDataTypeDecl;
         addModifier(bufferVarDecl, groupVariableModifier);
         addModifier(
             bufferDataTypeDecl,

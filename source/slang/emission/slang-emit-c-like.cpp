@@ -3135,8 +3135,8 @@ void CLikeSourceEmitter::defaultEmitInstExpr(IRInst* inst, const EmitOpInfo& inO
             // For WGSL, an identity swizzle (`v.xyzw` of a 4-vector) is written as `v`.
             {
                 auto baseType = swizzleInst->getBase()->getDataType();
-                bool identity = getTarget() == CodeGenTarget::WGSL &&
-                                baseType == inst->getDataType() && as<IRVectorType>(baseType);
+                bool identity = shouldEmitCompactWGSL() && baseType == inst->getDataType() &&
+                                as<IRVectorType>(baseType);
                 for (UInt ee = 0; identity && ee < swizzleInst->getElementCount(); ++ee)
                 {
                     auto index = as<IRIntLit>(swizzleInst->getElementIndex(ee));

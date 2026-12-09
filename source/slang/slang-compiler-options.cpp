@@ -380,6 +380,9 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::WGSLMinify:
         case CompilerOptionName::InlineAllFunctions:
         case CompilerOptionName::PropagateConstantArguments:
+        case CompilerOptionName::DisableWGSLCompactSyntax:
+        case CompilerOptionName::DisableCBufferLookupSkip:
+        case CompilerOptionName::DisableOverloadResolutionCache:
         case CompilerOptionName::TrackLiveness:
         case CompilerOptionName::LoopInversion:
         case CompilerOptionName::AllowGLSL:
