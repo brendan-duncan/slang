@@ -5190,16 +5190,23 @@ attribute_syntax [raypayload] : RayPayloadAttribute;
 
 semantic sv_position
 {
+    // Hull and domain shaders read the position of each control point.
     [require(fragment)]
     [require(geometry)]
+    [require(hull)]
+    [require(domain)]
     get : float4;
 
     [require(fragment)]
     [require(geometry)]
+    [require(hull)]
+    [require(domain)]
     get : float3;
 
     [require(fragment)]
     [require(geometry)]
+    [require(hull)]
+    [require(domain)]
     get : float2;
 
     [require(vertex)]

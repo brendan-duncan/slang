@@ -106,7 +106,6 @@ float4 writeOnlyTwoDepths(
 float4 refPosition(__ref float4 position : SV_Position) : SV_Position
 //REFPOS:                       ^^^^^^^^ E38054
 //REFPOS:                       ^^^^^^^^ entry-point parameter 'position' cannot use the reference passing mode 'ref'
-//REFPOS:                       ^^^^^^^^ system value semantic 'SV_Position' cannot be used as input in 'vertex' shader stage
 {
     return position;
 }

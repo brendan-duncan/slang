@@ -291,6 +291,11 @@ static void validateSystemValueSemanticForType(
     splitNameAndIndex(semanticNameSlice, baseNameSlice, indexSlice);
     String baseName = String(baseNameSlice);
 
+    // A few SV_ semantics are ordinary attributes on a vertex shader input.
+    if (stage == Stage::Vertex && direction == SemanticDirection::Input &&
+        isVertexShaderInputAttributeSemantic(baseNameSlice))
+        return;
+
     // Look up the SemanticDecl
     auto semanticDecl = lookUpSemanticDecl(astBuilder, visitor, baseName, scope);
 

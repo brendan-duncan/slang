@@ -2,6 +2,7 @@
 #include "slang-parameter-binding.h"
 
 #include "compiler-core/slang-artifact-desc-util.h"
+#include "core/slang-char-util.h"
 #include "slang-type-layout.h"
 #include "slang.h"
 #include "slang/ir-passes/slang-ir-string-hash.h"
@@ -1999,6 +2000,30 @@ SimpleSemanticInfo decomposeSimpleSemantic(HLSLSimpleSemantic* semantic)
     return info;
 }
 
+bool isVertexShaderInputAttributeSemantic(UnownedStringSlice const& semanticName)
+{
+    // The `SV_` semantics FXC and DXC accept on a vertex shader input as an ordinary attribute,
+    // because they name values other stages write. Any other `SV_` semantic there is either a
+    // vertex system value (`SV_VertexID`) or an error.
+    static const char* const kVertexInputAttributeSemantics[] = {
+        "sv_position",
+        "sv_clipdistance",
+        "sv_culldistance",
+        "sv_rendertargetarrayindex",
+        "sv_viewportarrayindex",
+    };
+    Index nameLength = semanticName.getLength();
+    while (nameLength > 0 && CharUtil::isDigit(semanticName[nameLength - 1]))
+        nameLength--;
+    UnownedStringSlice baseName = semanticName.head(nameLength);
+    for (auto name : kVertexInputAttributeSemantics)
+    {
+        if (baseName.caseInsensitiveEquals(UnownedStringSlice(name)))
+            return true;
+    }
+    return false;
+}
+
 static RefPtr<TypeLayout> processSimpleEntryPointParameter(
     ParameterBindingContext* context,
     Type* type,
@@ -2019,9 +2044,15 @@ static RefPtr<TypeLayout> processSimpleEntryPointParameter(
 
     // First we check for a system-value semantic, operating
     // under the assumption that *any* semantic with an `SV_`
-    // or `NV_` prefix is a system value.
+    // or `NV_` prefix is a system value, except for the few that
+    // a vertex shader input takes as an ordinary attribute, as
+    // FXC and DXC do (`SV_Position`).
     //
-    if (sn.startsWith("sv_") || sn.startsWith("nv_"))
+    const bool isVertexInputAttribute =
+        state.stage == Stage::Vertex &&
+        state.directionMask == kEntryPointParameterDirection_Input &&
+        isVertexShaderInputAttributeSemantic(sn.getUnownedSlice());
+    if ((sn.startsWith("sv_") || sn.startsWith("nv_")) && !isVertexInputAttribute)
     {
         // Fragment shader color/render target outputs need to be handled
         // specially, because they are declared with an `SV`-prefixed

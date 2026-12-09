@@ -383,6 +383,7 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::DisableWGSLCompactSyntax:
         case CompilerOptionName::DisableCBufferLookupSkip:
         case CompilerOptionName::DisableOverloadResolutionCache:
+        case CompilerOptionName::PreserveShaderParameterNames:
         case CompilerOptionName::TrackLiveness:
         case CompilerOptionName::LoopInversion:
         case CompilerOptionName::AllowGLSL:

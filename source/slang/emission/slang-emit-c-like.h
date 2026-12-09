@@ -817,6 +817,11 @@ protected:
 
     String _generateUniqueName(const UnownedStringSlice& slice);
 
+    // -preserve-shader-parameter-names: the global shader parameters and constant-buffer fields
+    // that keep their declared names, and those names, which generated names must avoid.
+    void _collectPreservedNames(IRModule* module);
+    String _generatePreservedName(IRInst* inst);
+
     // Sort witnessTable entries according to the order defined in the witnessed interface type.
     List<IRWitnessTableEntry*> getSortedWitnessTableEntries(IRWitnessTable* witnessTable);
 
@@ -871,6 +876,11 @@ protected:
     // Map a string name to the number of times we have seen this
     // name used so far during code emission.
     Dictionary<String, UInt> m_uniqueNameCounters;
+
+    // See `_collectPreservedNames`. Collected on first use.
+    bool m_preservedNamesCollected = false;
+    HashSet<IRInst*> m_preservedNameInsts;
+    HashSet<String> m_preservedNames;
 
     // Map an IR instruction to the name that we've decided
     // to use for it when emitting code.

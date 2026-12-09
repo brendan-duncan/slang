@@ -504,7 +504,9 @@ GLSLSystemValueInfo* getGLSLSystemValueInfo(
             name = "gl_FragCoord";
             systemValueKind = GLSLSystemValueKind::PositionInput;
         }
-        else if (stage == Stage::Geometry && kind == LayoutResourceKind::VaryingInput)
+        else if (
+            (stage == Stage::Geometry || stage == Stage::Hull || stage == Stage::Domain) &&
+            kind == LayoutResourceKind::VaryingInput)
         {
             // As a GS input, the correct syntax is `gl_in[...].gl_Position`,
             // but that is not compatible with picking the array dimension later,
@@ -1237,6 +1239,15 @@ IRTypeLayout* createPatchConstantFuncResultTypeLayout(
                 // A field with a user semantic (non-sv_) or no semantic is an ordinary varying
                 // output: give it a real location instead of leaving it at the default (location
                 // 0), which would collide with per-control-point outputs (see #12726).
+                // Keep the semantic, upper-cased as for other varyings, for -fspv-reflect. A
+                // semantic without an index has a negative one.
+                if (decoration)
+                {
+                    const int semanticIndex = decoration->getSemanticIndex();
+                    fieldVarLayoutBuilder.setUserSemantic(
+                        String(decoration->getSemanticName()).toUpper(),
+                        UInt(semanticIndex < 0 ? 0 : semanticIndex));
+                }
                 auto varLayoutForKind =
                     fieldVarLayoutBuilder.findOrAddResourceInfo(LayoutResourceKind::VaryingOutput);
 
@@ -1316,6 +1327,20 @@ ScalarizedVal legalizeEntryPointReturnValueForGLSL(
     IRFunc* func,
     IRVarLayout* resultLayout);
 
+// The system-value semantic of a patch constant function parameter: from its layout or, when it has
+// no layout of its own, from the semantic it was declared with.
+static UnownedStringSlice getPatchConstantParamSystemValue(IRParam* param)
+{
+    if (auto layout = findVarLayout(param))
+    {
+        if (auto sysAttr = layout->findSystemValueSemanticAttr())
+            return sysAttr->getName();
+    }
+    if (auto semantic = param->findDecoration<IRSemanticDecoration>())
+        return semantic->getSemanticName();
+    return UnownedStringSlice();
+}
+
 void invokePatchConstantFuncInHullShader(
     GLSLLegalizationContext* context,
     CodeGenContext* codeGenContext,
@@ -1334,6 +1359,31 @@ void invokePatchConstantFuncInHullShader(
             break;
         }
     }
+
+    // Check every parameter before rewriting the entry point, so that an error leaves valid IR.
+    auto constantFunc = as<IRFunc>(patchConstantFuncDecor->getFunc());
+    for (auto param : constantFunc->getParams())
+    {
+        bool known;
+        if (as<IRHLSLOutputPatchType>(param->getDataType()))
+            known = outputPatchVal.flavor != ScalarizedVal::Flavor::none;
+        else if (as<IRHLSLInputPatchType>(param->getDataType()))
+            known = inputPatchArg != nullptr;
+        else
+        {
+            auto systemValue = getPatchConstantParamSystemValue(param);
+            known = systemValue.caseInsensitiveEquals(toSlice("SV_OutputControlPointID")) ||
+                    systemValue.caseInsensitiveEquals(toSlice("SV_PrimitiveID"));
+        }
+        if (!known)
+        {
+            context->getSink()->diagnose(Diagnostics::UnknownPatchConstantParameter{
+                .param = param,
+                .location = param->sourceLoc});
+            return;
+        }
+    }
+
     IRBuilder builder(entryPoint);
     builder.setInsertInto(entryPoint);
     IRBlock* conditionBlock = builder.emitBlock();
@@ -1353,30 +1403,15 @@ void invokePatchConstantFuncInHullShader(
     auto outputPatchArg = materializeValue(&builder, outputPatchVal);
 
     List<IRInst*> args;
-    auto constantFunc = as<IRFunc>(patchConstantFuncDecor->getFunc());
     for (auto param : constantFunc->getParams())
     {
         if (as<IRHLSLOutputPatchType>(param->getDataType()))
         {
-            if (!outputPatchArg)
-            {
-                context->getSink()->diagnose(Diagnostics::UnknownPatchConstantParameter{
-                    .param = param,
-                    .location = param->sourceLoc});
-                return;
-            }
             param->setFullType(outputPatchArg->getDataType());
             args.add(outputPatchArg);
         }
         else if (auto inputPatchType = as<IRHLSLInputPatchType>(param->getDataType()))
         {
-            if (!inputPatchArg)
-            {
-                context->getSink()->diagnose(Diagnostics::UnknownPatchConstantParameter{
-                    .param = param,
-                    .location = param->sourceLoc});
-                return;
-            }
             auto arrayType = builder.getArrayType(
                 inputPatchType->getElementType(),
                 inputPatchType->getElementCount());
@@ -1385,39 +1420,10 @@ void invokePatchConstantFuncInHullShader(
         }
         else
         {
-            auto layout = findVarLayout(param);
-            if (!layout)
-            {
-                context->getSink()->diagnose(Diagnostics::UnknownPatchConstantParameter{
-                    .param = param,
-                    .location = param->sourceLoc});
-                return;
-            }
-            auto sysAttr = layout->findSystemValueSemanticAttr();
-            if (!sysAttr)
-            {
-                context->getSink()->diagnose(Diagnostics::UnknownPatchConstantParameter{
-                    .param = param,
-                    .location = param->sourceLoc});
-                return;
-            }
-            if (sysAttr->getName().caseInsensitiveEquals(toSlice("SV_OutputControlPointID")))
-            {
-                args.add(getOrCreateBuiltinParamForHullShader(
-                    context,
-                    toSlice("SV_OutputControlPointID")));
-            }
-            else if (sysAttr->getName().caseInsensitiveEquals(toSlice("SV_PrimitiveID")))
-            {
-                args.add(getOrCreateBuiltinParamForHullShader(context, toSlice("SV_PrimitiveID")));
-            }
-            else
-            {
-                context->getSink()->diagnose(Diagnostics::UnknownPatchConstantParameter{
-                    .param = param,
-                    .location = param->sourceLoc});
-                return;
-            }
+            // Checked above: SV_OutputControlPointID or SV_PrimitiveID.
+            args.add(getOrCreateBuiltinParamForHullShader(
+                context,
+                getPatchConstantParamSystemValue(param)));
         }
     }
 
@@ -1989,6 +1995,26 @@ ScalarizedVal createSimpleGLSLGlobalVarying(
         if (!systemValueInfo && nameHintSB.getLength())
         {
             builder->addNameHintDecoration(legalizedParamPtr, nameHintSB.getUnownedSlice());
+        }
+
+        // With -fspv-reflect, record the HLSL semantic the parameter was declared with, as DXC
+        // does, so that tools can match stage inputs and outputs by semantic. The SPIR-V emitter
+        // writes it as a UserSemantic decoration.
+        if (!systemValueInfo && isSPIRV(codeGenContext->getTargetFormat()) &&
+            codeGenContext->getTargetProgram()->getOptionSet().getBoolOption(
+                CompilerOptionName::VulkanEmitReflection))
+        {
+            if (auto semantic = userDeclaredParamVarLayout->findAttr<IRSemanticAttr>())
+            {
+                StringBuilder semanticName;
+                semanticName << semantic->getName();
+                if (semantic->getIndex() != 0)
+                    semanticName << semantic->getIndex();
+                builder->addSemanticDecoration(
+                    legalizedParamPtr,
+                    semanticName.getUnownedSlice(),
+                    IRIntegerValue(semantic->getIndex()));
+            }
         }
 
         createVarLayoutForLegalizedGlobalParam(

@@ -2215,6 +2215,9 @@ static SlangResult _getEntryPointResult(
         return SLANG_FAIL;
 
     outArtifact = targetProgram->getExistingEntryPointResult(entryPointIndex);
+    // A target compiled as a whole program (SPIR-V) has no result per entry point.
+    if (!outArtifact)
+        return SLANG_FAIL;
     return SLANG_OK;
 }
 

@@ -1187,10 +1187,79 @@ String CLikeSourceEmitter::_generateUniqueName(const UnownedStringSlice& name)
     String key = sb.produceString();
 
     UInt& countRef = m_uniqueNameCounters.getOrAddValue(key, 0);
-    const UInt count = countRef;
-    countRef = count + 1;
+    for (;;)
+    {
+        const UInt count = countRef;
+        countRef = count + 1;
 
-    sb.append(Int32(count));
+        StringBuilder candidate;
+        candidate << key << Int32(count);
+        String uniqueName = candidate.produceString();
+        // A preserved name can end in what looks like a uniquifying suffix (`color_0`).
+        if (!m_preservedNames.contains(uniqueName))
+            return uniqueName;
+    }
+}
+
+void CLikeSourceEmitter::_collectPreservedNames(IRModule* module)
+{
+    if (m_preservedNamesCollected)
+        return;
+    m_preservedNamesCollected = true;
+
+    if (getSourceLanguage() != SourceLanguage::HLSL ||
+        !getTargetProgram()->getOptionSet().getBoolOption(
+            CompilerOptionName::PreserveShaderParameterNames))
+        return;
+
+    // The global shader parameters keep their names, and so do the fields of the structs their
+    // constant buffers hold, including structs nested in those (a downstream compiler reports
+    // `cbuffer` members, unpacked or not, and the members of struct-typed ones, by name). HLSL
+    // declares all of these at global scope or inside a struct, so the source names cannot
+    // collide with one another; generated names avoid them.
+    List<IRStructType*> structsToVisit;
+    HashSet<IRInst*> visitedStructs;
+    auto addStruct = [&](IRType* type)
+    {
+        if (auto structType = as<IRStructType>(unwrapArray(type)))
+        {
+            if (visitedStructs.add(structType))
+                structsToVisit.add(structType);
+        }
+    };
+
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto param = as<IRGlobalParam>(inst);
+        if (!param || !param->findDecoration<IRNameHintDecoration>())
+            continue;
+        m_preservedNameInsts.add(param);
+        if (auto group = as<IRUniformParameterGroupType>(unwrapArray(param->getDataType())))
+            addStruct(group->getElementType());
+    }
+    while (structsToVisit.getCount() != 0)
+    {
+        auto structType = structsToVisit.getLast();
+        structsToVisit.removeLast();
+        for (auto field : structType->getFields())
+        {
+            if (field->getKey()->findDecoration<IRNameHintDecoration>())
+                m_preservedNameInsts.add(field->getKey());
+            addStruct(field->getFieldType());
+        }
+    }
+
+    for (auto inst : m_preservedNameInsts)
+        m_preservedNames.add(_generatePreservedName(inst));
+}
+
+String CLikeSourceEmitter::_generatePreservedName(IRInst* inst)
+{
+    // The declared name, with any character that is not valid in an identifier (`.` in the
+    // names legalization gives resources split out of structs) replaced by `_`.
+    StringBuilder sb;
+    for (auto c : inst->findDecoration<IRNameHintDecoration>()->getName())
+        sb.appendChar(CharUtil::isAlphaOrDigit(c) || c == '_' ? c : '_');
     return sb.produceString();
 }
 
@@ -1260,6 +1329,10 @@ String CLikeSourceEmitter::generateName(IRInst* inst)
     {
         return getTargetBuiltinVarName(inst, builtinTargetVarDecoration->getBuiltinVarName());
     }
+
+    _collectPreservedNames(inst->getModule());
+    if (m_preservedNameInsts.contains(inst))
+        return _generatePreservedName(inst);
 
     // If we have a name hint on the instruction, then we will try to use that
     // to provide the basis for the actual name in the output code.
@@ -2654,7 +2727,8 @@ bool CLikeSourceEmitter::isSingleElementConstantBuffer(IRInst* cbufferType)
 
 bool CLikeSourceEmitter::shouldForceUnpackConstantBufferElements(IRInst* cbufferType)
 {
-    if (getTargetReq()->getTarget() != CodeGenTarget::HLSL)
+    // HLSL output, including the HLSL handed to DXC for DXIL.
+    if (getSourceLanguage() != SourceLanguage::HLSL)
         return false;
     if (!getTargetProgram()->getOptionSet().getBoolOption(
             CompilerOptionName::NoHLSLPackConstantBufferElements))

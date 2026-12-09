@@ -6219,7 +6219,7 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
                 if (semanticName == "sv_position")
                 {
                     auto importDecor = builtinVar->findDecoration<IRImportDecoration>();
-                    if (importDecor->getMangledName() == "gl_FragCoord")
+                    if (importDecor && importDecor->getMangledName() == "gl_FragCoord")
                     {
                         // SV_POSITION is not necessarily a depth output,
                         // if it is not written to, we don't need to emit
@@ -7890,6 +7890,9 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
                 if (semanticName == "sv_position")
                 {
                     auto importDecor = inst->findDecoration<IRImportDecoration>();
+                    // A vertex shader input SV_Position is an ordinary vertex attribute.
+                    if (!importDecor)
+                        return nullptr;
                     if (importDecor->getMangledName() == "gl_FragCoord")
                         return getBuiltinGlobalVar(inst->getFullType(), SpvBuiltInFragCoord, inst);
                     else

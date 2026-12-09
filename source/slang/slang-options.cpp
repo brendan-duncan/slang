@@ -1346,6 +1346,12 @@ void initCommandOptions(CommandOptions& options)
          nullptr,
          "Resolve every call from scratch rather than reusing the overload chosen for an earlier "
          "call with the same core-module callee and argument types. Affects compile time only."},
+        {OptionKind::PreserveShaderParameterNames,
+         "-preserve-shader-parameter-names",
+         nullptr,
+         "In HLSL output, name global shader parameters and the fields of their constant buffers "
+         "as declared, without uniquifying suffixes, so that the downstream compiler's reflection "
+         "reports the source names."},
         {OptionKind::HLSLMethodsMutatingByDefault,
          "-fhlsl-methods-mutating-by-default",
          nullptr,
@@ -3527,6 +3533,7 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
         case OptionKind::DisableWGSLCompactSyntax:
         case OptionKind::DisableCBufferLookupSkip:
         case OptionKind::DisableOverloadResolutionCache:
+        case OptionKind::PreserveShaderParameterNames:
         case OptionKind::EnableExperimentalDynamicDispatch:
         case OptionKind::EmitIr:
         case OptionKind::DumpIntermediates:

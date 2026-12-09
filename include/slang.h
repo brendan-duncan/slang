@@ -1424,6 +1424,11 @@ typedef uint32_t SlangSizeT;
         // earlier call with the same core-module callee and argument types. Compile-time only.
         DisableOverloadResolutionCache = 175,
 
+        // `bool`: In HLSL output, give global shader parameters and the fields of their constant
+        // buffers the names they were declared with, without uniquifying suffixes, so that the
+        // reflection of the downstream compiler's output reports the source names.
+        PreserveShaderParameterNames = 176,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,

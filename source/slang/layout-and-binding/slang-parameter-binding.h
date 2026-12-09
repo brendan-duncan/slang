@@ -34,6 +34,11 @@ bool splitNameAndIndex(
     UnownedStringSlice& outName,
     UnownedStringSlice& outDigits);
 
+/// True if `semanticName` is an `SV_` semantic that a vertex shader input takes as an ordinary
+/// vertex attribute, as FXC and DXC do: `SV_Position`, `SV_ClipDistance`, `SV_CullDistance`,
+/// `SV_RenderTargetArrayIndex` and `SV_ViewportArrayIndex`. A trailing index is ignored.
+bool isVertexShaderInputAttributeSemantic(UnownedStringSlice const& semanticName);
+
 } // namespace Slang
 
 #endif
