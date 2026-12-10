@@ -231,6 +231,20 @@ struct CleanUpVoidContext
                     ii->removeAndDeallocate();
             }
             break;
+        case kIROp_Store:
+            {
+                // Remove stores of void values. They write nothing, and the void field they
+                // may write to is removed from its struct type.
+                auto store = as<IRStore>(inst);
+                if (auto valueType = store->getVal()->getDataType())
+                {
+                    if (valueType->getOp() == kIROp_VoidType)
+                    {
+                        m_instsToRemove.add(store);
+                    }
+                }
+            }
+            break;
         default:
             break;
         }
