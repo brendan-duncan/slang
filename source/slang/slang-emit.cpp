@@ -3155,6 +3155,10 @@ Result linkAndOptimizeIR(
     case CodeGenTarget::MetalLibAssembly:
         {
             SLANG_PASS(legalizeIRForMetal, targetProgram, sink);
+            // Metal's fragment [[position]].w is 1/w_clip, as on WGSL.
+            if (targetProgram->getOptionSet().getBoolOption(
+                    CompilerOptionName::VulkanUseDxPositionW))
+                SLANG_PASS(rcpWOfPositionInputWGSL);
         }
         break;
     case CodeGenTarget::CSource:
