@@ -1421,7 +1421,39 @@ void WGSLSourceEmitter::emitSimpleValueImpl(IRInst* inst)
 
                 case BaseType::Half:
                     {
-                        if (m_halfAlias.getLength())
+                        // WGSL has no literal for an infinity or a NaN; convert the f32 one.
+                        const char* nonFiniteValue = nullptr;
+                        switch (litInst->getFloatKind())
+                        {
+                        case IRConstant::FloatKind::Nan:
+                            ensurePrelude(kWGSLBuiltinPreludeGetNan);
+                            nonFiniteValue = "_slang_getNan()";
+                            break;
+                        case IRConstant::FloatKind::PositiveInfinity:
+                            ensurePrelude(kWGSLBuiltinPreludeGetInfinity);
+                            nonFiniteValue = "_slang_getInfinity(true)";
+                            break;
+                        case IRConstant::FloatKind::NegativeInfinity:
+                            ensurePrelude(kWGSLBuiltinPreludeGetInfinity);
+                            nonFiniteValue = "_slang_getInfinity(false)";
+                            break;
+                        default:
+                            break;
+                        }
+                        if (nonFiniteValue)
+                        {
+                            if (m_halfAlias.getLength())
+                                emitHalfTypeName();
+                            else
+                            {
+                                m_writer->emit("f16");
+                                m_f16ExtensionEnabled = true;
+                            }
+                            m_writer->emit("(");
+                            m_writer->emit(nonFiniteValue);
+                            m_writer->emit(")");
+                        }
+                        else if (m_halfAlias.getLength())
                         {
                             // A suffix would fix the type to f16; a conversion of an abstract
                             // float literal is valid for either type of the alias.

@@ -23,6 +23,8 @@ cbuffer Params
 // F16: 0.040008544921875
 // F16: 0.199951171875
 // F16-DAG: 0.01000213623046875
+// WGSL has no infinity literal, so the out-of-range half is converted from an f32 infinity.
+// F16-DAG: f16(_slang_getInfinity(true))
 
 float4 main() : SV_Target
 {
