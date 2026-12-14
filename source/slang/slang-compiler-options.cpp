@@ -306,6 +306,8 @@ void CompilerOptionSet::writeCommandLineArgs(Session* globalSession, StringBuild
         case CompilerOptionName::IndentWidth:
         case CompilerOptionName::SPIRVResourceHeapStride:
         case CompilerOptionName::SPIRVSamplerHeapStride:
+        case CompilerOptionName::MetalResourceHeapBufferIndex:
+        case CompilerOptionName::MetalSamplerHeapBufferIndex:
             for (auto v : option.value)
             {
                 sb << " " << name << " " << v.intValue;

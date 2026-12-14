@@ -685,6 +685,22 @@ Specify the space index for the system defined global bindless resource array.
 Specify the byte stride for the resource descriptor heap when generating SPIRV with spvDescriptorHeapEXT. Defaults to 0, which will use OpConstantSizeOfEXT(ResourceType); for RaytracingAccelerationStructure entries, the 0 default emits a literal 8-byte ArrayStride for the uint64 device address elements. An explicit stride value still overrides these defaults; for acceleration-structure entries it must be at least 8 bytes. 
 
 
+<a id="metal-resource-heap-buffer-index"></a>
+### -metal-resource-heap-buffer-index
+
+**-metal-resource-heap-buffer-index &lt;index&gt;**
+
+Specify the Metal buffer index of the resource descriptor heap that ResourceDescriptorHeap reads: a buffer of 8-byte entries holding a texture's gpuResourceID or a buffer's gpuAddress. Defaults to the first buffer index the shader's parameters leave free. 
+
+
+<a id="metal-sampler-heap-buffer-index"></a>
+### -metal-sampler-heap-buffer-index
+
+**-metal-sampler-heap-buffer-index &lt;index&gt;**
+
+Specify the Metal buffer index of the sampler descriptor heap that SamplerDescriptorHeap reads: a buffer of 8-byte sampler gpuResourceIDs. Defaults to the first buffer index left free after the resource heap. 
+
+
 <a id="spirv-sampler-heap-stride"></a>
 ### -spirv-sampler-heap-stride
 

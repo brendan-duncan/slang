@@ -1434,6 +1434,17 @@ typedef uint32_t SlangSizeT;
         // needs the DrawParameters capability).
         VulkanDxcVertexInstanceID = 177,
 
+        // `int`: Metal buffer index of the resource descriptor heap that `ResourceDescriptorHeap`
+        // reads, a buffer of 8-byte entries: a texture's `gpuResourceID` or a buffer's
+        // `gpuAddress`. When unset, the heap takes the first buffer index the shader's parameters
+        // leave free.
+        MetalResourceHeapBufferIndex = 178,
+
+        // `int`: Metal buffer index of the sampler descriptor heap that `SamplerDescriptorHeap`
+        // reads, a buffer of 8-byte sampler `gpuResourceID`s. When unset, the heap takes the first
+        // buffer index left free after the resource heap.
+        MetalSamplerHeapBufferIndex = 179,
+
         // Do not assign an explicit value to CountOf. It must remain one past the last option,
         // which it derives implicitly from the preceding (highest-valued) enumerator.
         CountOf,

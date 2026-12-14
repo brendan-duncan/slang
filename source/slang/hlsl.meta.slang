@@ -29688,7 +29688,7 @@ __magic_type(UntypedResourceHandleType)
 __intrinsic_type($(kIROp_UntypedResourceHandleType))
 struct UntypedResourceHandle
 {
-    [require(glsl_hlsl_spirv_wgsl, descriptor_handle)]
+    [require(glsl_hlsl_metal_spirv_wgsl, descriptor_handle)]
     __intrinsic_op($(kIROp_CastUIntToUntypedResourceHandle))
     __init(uint index);
 }
@@ -29697,7 +29697,7 @@ __magic_type(UntypedSamplerHandleType)
 __intrinsic_type($(kIROp_UntypedSamplerHandleType))
 struct UntypedSamplerHandle
 {
-    [require(glsl_hlsl_spirv_wgsl, descriptor_handle)]
+    [require(glsl_hlsl_metal_spirv_wgsl, descriptor_handle)]
     __intrinsic_op($(kIROp_CastUIntToUntypedSamplerHandle))
     __init(uint index);
 }
@@ -29713,7 +29713,7 @@ uint __getUntypedSamplerHandleIndex(UntypedSamplerHandle h);
 // at the indexing site.
 struct __ResourceDescriptorHeapType
 {
-    [require(glsl_hlsl_spirv_wgsl, descriptor_handle)]
+    [require(glsl_hlsl_metal_spirv_wgsl, descriptor_handle)]
     __subscript(uint index) -> UntypedResourceHandle
     {
         [ForceInline] get { return UntypedResourceHandle(index); }
@@ -29722,7 +29722,7 @@ struct __ResourceDescriptorHeapType
 
 struct __SamplerDescriptorHeapType
 {
-    [require(glsl_hlsl_spirv_wgsl, descriptor_handle)]
+    [require(glsl_hlsl_metal_spirv_wgsl, descriptor_handle)]
     __subscript(uint index) -> UntypedSamplerHandle
     {
         [ForceInline] get { return UntypedSamplerHandle(index); }
@@ -29995,6 +29995,14 @@ T getDescriptorFromDescriptorHeapEXT<T:IOpaqueDescriptor>(uint2 handle)
 [ForceInline]
 T getDescriptorFromExplicitHeapIndex<T:IOpaqueDescriptor>(uint2 handle)
 {
+    // On Metal a `DescriptorHandle<T>` is the resource itself, so it cannot carry a heap index.
+    __target_switch
+    {
+    case metal:
+        return __metalLoadDescriptorFromHeap<T>(handle.x);
+    default:
+        break;
+    }
     if (usesNativeSpirvDescriptorHandle<T>())
     {
         __target_switch
@@ -30007,6 +30015,26 @@ T getDescriptorFromExplicitHeapIndex<T:IOpaqueDescriptor>(uint2 handle)
         }
     }
     return getDescriptorFromHandle(DescriptorHandle<T>(handle));
+}
+
+/// Load a descriptor from the Metal descriptor heaps that `ResourceDescriptorHeap` and
+/// `SamplerDescriptorHeap` read: two buffers of 8-byte entries, at the buffer indices that
+/// `-metal-resource-heap-buffer-index` and `-metal-sampler-heap-buffer-index` select.
+/// A resource entry holds a texture's `gpuResourceID` or a buffer's `gpuAddress`, and a sampler entry
+/// a sampler's `gpuResourceID` (Metal argument buffers tier 2).
+/// `lowerDynamicResourceHeap` turns each heap into a typed view of its buffer.
+[ForceInline]
+[require(metal)]
+T __metalLoadDescriptorFromHeap<T:IOpaqueDescriptor>(uint index)
+{
+    static_assert(T.kind != DescriptorKind.CombinedTextureSampler,
+                  "Cannot initialize a combined texture-sampler from a single ResourceDescriptorHeap index; "
+                  "load the texture and sampler separately from ResourceDescriptorHeap and SamplerDescriptorHeap.");
+    // A heap of combined texture-samplers would reach type legalization, which runs before the
+    // assertion above is reported and cannot split a heap into its texture and sampler parts.
+    if (T.kind == DescriptorKind.CombinedTextureSampler)
+        return __declVal<T>();
+    return __getDynamicResourceHeap<T>()[index];
 }
 
 /// Look up a descriptor in the WGSL resource table of Chromium's

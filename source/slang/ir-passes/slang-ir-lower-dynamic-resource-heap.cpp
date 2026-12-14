@@ -45,6 +45,78 @@ IRVarLayout* createResourceHeapVarLayoutWithSpaceAndBinding(
     return varLayoutBuilder.build();
 }
 
+// On Metal each descriptor heap is one buffer of 8-byte entries (argument buffers tier 2): a
+// texture's or sampler's `gpuResourceID`, or a buffer's `gpuAddress`. MSL gives every buffer index
+// to one parameter, so both heaps are declared as `StructuredBuffer<uint64_t>` and each typed heap
+// `T[]` reads its element through a pointer cast to `T`, as SPIRV-Cross's `spvDescriptorArray`
+// does.
+static void lowerDynamicResourceHeapForMetal(
+    IRModule* module,
+    TargetProgram* targetProgram,
+    List<IRInst*> const& workList)
+{
+    auto programLayout = targetProgram->getExistingLayout();
+    SLANG_RELEASE_ASSERT(programLayout);
+    SLANG_RELEASE_ASSERT(programLayout->metalResourceHeapBufferIndex >= 0);
+    SLANG_RELEASE_ASSERT(programLayout->metalSamplerHeapBufferIndex >= 0);
+
+    IRBuilder builder(module);
+    IRInst* heapParams[2] = {};
+    auto getHeapParam = [&](bool isSampler) -> IRInst*
+    {
+        auto& param = heapParams[isSampler ? 1 : 0];
+        if (param)
+            return param;
+        builder.setInsertBefore(workList[0]);
+        IRInst* typeOperands[2] = {
+            builder.getUInt64Type(),
+            builder.getType(kIROp_DefaultBufferLayoutType)};
+        auto bufferType = builder.getType(kIROp_HLSLStructuredBufferType, 2, typeOperands);
+        param = builder.createGlobalParam(bufferType);
+
+        IRTypeLayout::Builder typeLayoutBuilder(&builder);
+        typeLayoutBuilder.addResourceUsage(LayoutResourceKind::MetalBuffer, LayoutSize(1));
+        IRVarLayout::Builder varLayoutBuilder(&builder, typeLayoutBuilder.build());
+        varLayoutBuilder.findOrAddResourceInfo(LayoutResourceKind::MetalBuffer)->offset =
+            (UInt)(isSampler ? programLayout->metalSamplerHeapBufferIndex
+                             : programLayout->metalResourceHeapBufferIndex);
+        builder.addLayoutDecoration(param, varLayoutBuilder.build());
+        builder.addNameHintDecoration(
+            param,
+            isSampler ? toSlice("__slang_sampler_heap") : toSlice("__slang_resource_heap"));
+        return param;
+    };
+
+    for (auto heap : workList)
+    {
+        auto elementType = as<IRArrayTypeBase>(heap->getDataType())->getElementType();
+        auto heapParam = getHeapParam(as<IRSamplerStateTypeBase>(elementType) != nullptr);
+        auto elementPtrType =
+            builder.getPtrType(elementType, AccessQualifier::Read, AddressSpace::Global, nullptr);
+
+        traverseUses(
+            heap,
+            [&](IRUse* use)
+            {
+                auto user = use->getUser();
+                // `__metalLoadDescriptorFromHeap` only indexes the heap.
+                if (user->getOp() != kIROp_GetElement && user->getOp() != kIROp_GetElementPtr)
+                    SLANG_UNEXPECTED("Metal descriptor heap used other than by indexing");
+                builder.setInsertBefore(user);
+                auto entryPtr =
+                    builder.emitRWStructuredBufferGetElementPtr(heapParam, user->getOperand(1));
+                IRInst* castArgs[] = {entryPtr};
+                auto elementPtr =
+                    builder.emitIntrinsicInst(elementPtrType, kIROp_PtrCast, 1, castArgs);
+                IRInst* replacement =
+                    user->getOp() == kIROp_GetElement ? builder.emitLoad(elementPtr) : elementPtr;
+                user->replaceUsesWith(replacement);
+                user->removeAndDeallocate();
+            });
+        heap->removeAndDeallocate();
+    }
+}
+
 void lowerDynamicResourceHeap(IRModule* module, TargetProgram* targetProgram, DiagnosticSink* sink)
 {
     List<IRInst*> workList;
@@ -69,6 +141,12 @@ void lowerDynamicResourceHeap(IRModule* module, TargetProgram* targetProgram, Di
             sink->diagnose(Diagnostics::TargetDoesNotSupportDescriptorHandle{});
             return;
         }
+    }
+
+    if (isMetalTarget(targetProgram->getTargetReq()))
+    {
+        lowerDynamicResourceHeapForMetal(module, targetProgram, workList);
+        return;
     }
 
     auto bindlessSpaceIndex = getBindlessSpaceIndex(targetProgram);

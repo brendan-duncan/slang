@@ -738,8 +738,17 @@ the descriptor heap is not currently supported in either form -- an unrelated li
 combined-sampler lowering.) The recovered value rides the
 existing `DescriptorHandle<T>` lowering, so this syntax is available on the same targets as the
 `DescriptorHandle<T>` representation it builds — HLSL, SPIR-V, GLSL, and WGSL — and lowers through the
-bindless path described below. On targets where that representation is unavailable (Metal, CUDA, CPU),
-using the syntax is diagnosed at compile time, exactly as explicit `DescriptorHandle<T>` construction is.
+bindless path described below. On CUDA and CPU, where that representation is unavailable, using the
+syntax is diagnosed at compile time, exactly as explicit `DescriptorHandle<T>` construction is.
+
+On Metal, where a `DescriptorHandle<T>` is the resource itself and cannot carry a heap index, the syntax
+reads two descriptor heap buffers instead (Metal argument buffers tier 2). The resource heap is a buffer
+of 8-byte entries holding a texture's `gpuResourceID` or a buffer's `gpuAddress`; the sampler heap holds
+8-byte sampler `gpuResourceID`s. Every resource type reads the same resource heap entry for an index, so
+the host writes each descriptor once. `-metal-resource-heap-buffer-index` and
+`-metal-sampler-heap-buffer-index` select the buffer indices; by default the heaps take the first buffer
+indices the shader's parameters leave free. A combined texture-sampler cannot be built from a single
+heap index on Metal either.
 
 Under `spvBindlessTextureNV`, a texture/sampler `.Handle` is a native `uint64` bindless handle that
 cannot hold a `uint2` heap index, so recovering a `T.Handle` from a heap index is **rejected at compile

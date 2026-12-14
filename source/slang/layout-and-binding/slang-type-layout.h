@@ -1276,6 +1276,11 @@ public:
     /// -1 means no bindless space was reserved for this program and target.
     /// >= 0 means a stable space was allocated; it does not by itself prove post-lowering heap use.
     Int bindlessSpaceIndex = -1;
+
+    /// The Metal buffer indices reserved for the resource and sampler descriptor heaps that
+    /// `ResourceDescriptorHeap` and `SamplerDescriptorHeap` read on Metal, or -1 on other targets.
+    Int metalResourceHeapBufferIndex = -1;
+    Int metalSamplerHeapBufferIndex = -1;
 };
 
 StructTypeLayout* getGlobalStructLayout(ProgramLayout* programLayout);

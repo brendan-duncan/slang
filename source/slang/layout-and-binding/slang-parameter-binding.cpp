@@ -4872,6 +4872,32 @@ RefPtr<ProgramLayout> generateParameterBindings(TargetProgram* targetProgram, Di
         programLayout->bindlessSpaceIndex = availableIndex;
     }
 
+    // On Metal the descriptor heaps are two buffers of 8-byte entries, so reserve a buffer index
+    // for each, after every shader parameter has its own.
+    if (isMetalTarget(targetReq))
+    {
+        auto& usedBuffers = _getOrCreateUsedRangeSetForSpace(&context, 0)
+                                ->usedResourceRanges[(int)LayoutResourceKind::MetalBuffer];
+        auto reserveHeapBuffer = [&](CompilerOptionName option) -> Int
+        {
+            auto& optionSet = targetProgram->getOptionSet();
+            if (optionSet.hasOption(option))
+            {
+                UInt index = (UInt)optionSet.getIntOption(option);
+                if (usedBuffers.contains(index))
+                    sink->diagnose(
+                        Diagnostics::MetalDescriptorHeapBufferIndexInUse{.index = (int)index});
+                usedBuffers.Add(nullptr, index, index + 1);
+                return (Int)index;
+            }
+            return (Int)usedBuffers.Allocate(nullptr, LayoutOffset(1));
+        };
+        programLayout->metalResourceHeapBufferIndex =
+            reserveHeapBuffer(CompilerOptionName::MetalResourceHeapBufferIndex);
+        programLayout->metalSamplerHeapBufferIndex =
+            reserveHeapBuffer(CompilerOptionName::MetalSamplerHeapBufferIndex);
+    }
+
     return programLayout;
 }
 

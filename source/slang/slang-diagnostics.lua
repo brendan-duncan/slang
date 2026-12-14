@@ -5311,6 +5311,13 @@ warning(
 )
 
 warning(
+    "metal-descriptor-heap-buffer-index-in-use",
+    39034,
+    "Metal descriptor heap buffer index in use",
+    span { loc = "location", message = "the requested Metal descriptor heap buffer index '~index:Int' is also used by a shader parameter." }
+)
+
+warning(
     "register-modifier-but-no-vulkan-layout",
     39013,
     "D3D register without Vulkan binding",

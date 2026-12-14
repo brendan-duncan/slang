@@ -3,7 +3,7 @@
 // `ResourceDescriptorHeap[i]` subscript. This is the escape hatch around a subscript-only gate:
 // without gating the constructor too, `Texture2D t = UntypedResourceHandle(i);` would still reach
 // the untyped-handle-to-concrete-type conversion and emit garbage on a target that cannot lower a
-// `uint2` descriptor handle (here Metal). The `[require(glsl_hlsl_spirv_wgsl, descriptor_handle)]`
+// `uint2` descriptor handle (here CUDA). The `[require(glsl_hlsl_metal_spirv_wgsl, descriptor_handle)]`
 // on the untyped handle constructors closes that escape — direct construction is diagnosed the
 // same as the subscript form.
 //
@@ -14,8 +14,8 @@
 // constructor lets that entry point compile clean and fails its directive, instead of passing on
 // the other constructor's diagnostic (which a single shared `CHECK: E36107` could not catch).
 
-//TEST:SIMPLE(filecheck=RES,exit-code=2): -target metal -stage compute -entry resourceMain
-//TEST:SIMPLE(filecheck=SAMP,exit-code=2): -target metal -stage compute -entry samplerMain
+//TEST:SIMPLE(filecheck=RES,exit-code=2): -target cuda -stage compute -entry resourceMain
+//TEST:SIMPLE(filecheck=SAMP,exit-code=2): -target cuda -stage compute -entry samplerMain
 
 RWStructuredBuffer<float> outputBuffer;
 Texture2D boundTexture;

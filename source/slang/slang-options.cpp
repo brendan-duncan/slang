@@ -1010,6 +1010,19 @@ void initCommandOptions(CommandOptions& options)
          "ArrayStride for the uint64 device address elements. An explicit stride value still "
          "overrides these defaults; for acceleration-structure entries it must be at least 8 "
          "bytes."},
+        {OptionKind::MetalResourceHeapBufferIndex,
+         "-metal-resource-heap-buffer-index",
+         "-metal-resource-heap-buffer-index <index>",
+         "Specify the Metal buffer index of the resource descriptor heap that "
+         "ResourceDescriptorHeap reads: a buffer of 8-byte entries holding a texture's "
+         "gpuResourceID or a buffer's gpuAddress. Defaults to the first buffer index the shader's "
+         "parameters leave free."},
+        {OptionKind::MetalSamplerHeapBufferIndex,
+         "-metal-sampler-heap-buffer-index",
+         "-metal-sampler-heap-buffer-index <index>",
+         "Specify the Metal buffer index of the sampler descriptor heap that SamplerDescriptorHeap "
+         "reads: a buffer of 8-byte sampler gpuResourceIDs. Defaults to the first buffer index "
+         "left free after the resource heap."},
         {OptionKind::SPIRVSamplerHeapStride,
          "-spirv-sampler-heap-stride",
          "-spirv-sampler-heap-stride <stride>",
@@ -4680,6 +4693,8 @@ SlangResult OptionsParser::_parse(int argc, char const* const* argv)
         case OptionKind::BindlessSpaceIndex:
         case OptionKind::SPIRVSamplerHeapStride:
         case OptionKind::SPIRVResourceHeapStride:
+        case OptionKind::MetalResourceHeapBufferIndex:
+        case OptionKind::MetalSamplerHeapBufferIndex:
             {
                 Int index = 0;
                 SLANG_RETURN_ON_FAIL(_expectUInt(arg, index));
