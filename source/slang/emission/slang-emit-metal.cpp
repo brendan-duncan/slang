@@ -954,7 +954,8 @@ bool MetalSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inO
             m_writer->emit("as_type<");
             emitType(elementType);
             m_writer->emit(">(");
-            emitOperand(buffer, getInfo(EmitOp::General));
+            // The buffer is indexed, so it binds as the left side of a postfix operator.
+            emitOperand(buffer, leftSide(getInfo(EmitOp::General), getInfo(EmitOp::Postfix)));
             m_writer->emit("[(");
             emitOperand(offset, getInfo(EmitOp::General));
             m_writer->emit(")>>2])");
@@ -966,7 +967,7 @@ bool MetalSourceEmitter::tryEmitInstExprImpl(IRInst* inst, const EmitOpInfo& inO
             // Other element types should have been lowered by previous legalization passes.
             auto buffer = inst->getOperand(0);
             auto offset = inst->getOperand(1);
-            emitOperand(buffer, getInfo(EmitOp::General));
+            emitOperand(buffer, leftSide(getInfo(EmitOp::General), getInfo(EmitOp::Postfix)));
             m_writer->emit("[(");
             emitOperand(offset, getInfo(EmitOp::General));
             m_writer->emit(")>>2] = as_type<uint32_t>(");
