@@ -25,6 +25,12 @@ namespace Slang
 //    operation.
 //  * Only 32-bit integers are atomic leaves; 64-bit integers are never retyped (WGSL has no
 //    64-bit atomics here).
+//  * A vector of 32-bit integers becomes `array<atomic<T>, N>`, so an atomic on one component
+//    (`InterlockedAdd(buffer[i].x, ...)`) is legal; whole-vector loads and stores become
+//    per-component atomic accesses. Only where the layout cannot change: in workgroup memory any
+//    vector, and as a storage-buffer element only 2- and 4-component vectors (`vec3` has a 16-byte
+//    stride, `array<atomic<u32>, 3>` a 12-byte one). Vector fields of structs are never retyped
+//    (alignment differs), so an atomic on one is still emitted unchanged.
 //  * A `RWByteAddressBuffer` becomes a structured buffer of `atomic<u32>`. Load/Store of 32-bit
 //    scalars and vectors of up to four words are split into per-word atomic accesses at byte
 //    offset / 4, which assumes 4-byte-aligned offsets. If any other access shape is present
@@ -129,6 +135,28 @@ static IRIntegerValue getUnrollableArrayLength(IRType* type)
     return count->getValue();
 }
 
+// Which integer vectors may be retyped to `array<atomic<T>, N>` without changing the memory layout.
+enum class VectorRetyping
+{
+    None,          // struct fields: a vector's alignment is larger than the array's
+    TwoOrFour,     // storage-buffer elements: same size and stride for 2 and 4 components only
+    Any,           // workgroup memory, which has no host-visible layout
+};
+
+static IRIntegerValue getRetypableVectorLength(IRType* type, VectorRetyping retyping)
+{
+    auto vectorType = as<IRVectorType>(type);
+    if (!vectorType || retyping == VectorRetyping::None || !isAtomicLeafType(vectorType->getElementType()))
+        return -1;
+    auto count = as<IRIntLit>(vectorType->getElementCount());
+    if (!count)
+        return -1;
+    auto length = count->getValue();
+    if (retyping == VectorRetyping::TwoOrFour && length != 2 && length != 4)
+        return -1;
+    return length;
+}
+
 struct WGSLAtomicsContext
 {
     IRModule* module;
@@ -160,15 +188,22 @@ struct WGSLAtomicsContext
     // `uint` -> `atomic<uint>`, `uint[N]` -> `atomic<uint>[N]`, and a struct -> a copy whose
     // integer fields (including integer arrays and nested structs) are atomic. Applied
     // recursively. Null if nothing can be atomic.
-    IRType* makeAtomicStorageType(IRType* type)
+    IRType* makeAtomicStorageType(IRType* type, VectorRetyping vectors = VectorRetyping::Any)
     {
         if (as<IRAtomicType>(type) || atomicStructSet.contains(type))
             return type;
         if (isAtomicLeafType(type))
             return getAtomicType(type);
+        auto vectorLength = getRetypableVectorLength(type, vectors);
+        if (vectorLength >= 0)
+        {
+            return builder.getArrayType(
+                getAtomicType(as<IRVectorType>(type)->getElementType()),
+                builder.getIntValue(builder.getIntType(), vectorLength));
+        }
         if (auto arrayType = as<IRArrayTypeBase>(type))
         {
-            auto element = makeAtomicStorageType(arrayType->getElementType());
+            auto element = makeAtomicStorageType(arrayType->getElementType(), vectors);
             if (!element)
                 return nullptr;
             return builder.getArrayTypeBase(
@@ -185,7 +220,8 @@ struct WGSLAtomicsContext
             bool hasAtomicField = false;
             for (auto field : structType->getFields())
             {
-                IRType* fieldType = makeAtomicStorageType(field->getFieldType());
+                IRType* fieldType =
+                    makeAtomicStorageType(field->getFieldType(), VectorRetyping::None);
                 if (fieldType)
                     hasAtomicField = true;
                 else
@@ -236,6 +272,15 @@ struct WGSLAtomicsContext
         auto pointee = getPointee(ptr);
         if (as<IRAtomicType>(pointee))
             return emitAtomicLoad(valueType, ptr);
+        if (auto vectorType = as<IRVectorType>(valueType); vectorType && isAtomicStorage(pointee))
+        {
+            List<IRInst*> components;
+            for (IRIntegerValue i = 0; i < getIntVal(vectorType->getElementCount()); i++)
+                components.add(emitAtomicLoad(
+                    vectorType->getElementType(),
+                    builder.emitElementAddress(ptr, i)));
+            return builder.emitMakeVector(valueType, components);
+        }
         auto length = getUnrollableArrayLength(valueType);
         if (length >= 0 && isAtomicStorage(pointee))
         {
@@ -265,6 +310,16 @@ struct WGSLAtomicsContext
         if (as<IRAtomicType>(pointee))
         {
             builder.emitAtomicStore(ptr, value, relaxedOrder());
+            return;
+        }
+        auto vectorType = as<IRVectorType>(value->getDataType());
+        if (vectorType && isAtomicStorage(pointee))
+        {
+            for (IRIntegerValue i = 0; i < getIntVal(vectorType->getElementCount()); i++)
+                builder.emitAtomicStore(
+                    builder.emitElementAddress(ptr, i),
+                    builder.emitElementExtract(value, i),
+                    relaxedOrder());
             return;
         }
         auto length = getUnrollableArrayLength(value->getDataType());
@@ -321,7 +376,7 @@ struct WGSLAtomicsContext
         }
         if (!elementType)
             return nullptr;
-        auto atomicElement = makeAtomicStorageType(elementType);
+        auto atomicElement = makeAtomicStorageType(elementType, VectorRetyping::TwoOrFour);
         if (!atomicElement)
             return nullptr;
         IRInst* operands[2] = {atomicElement, layout};
@@ -420,12 +475,36 @@ struct WGSLAtomicsContext
             case kIROp_RWStructuredBufferGetElementPtr:
                 if (use == user->getOperands())
                 {
+                    // A plain (non-atomic) member of an atomic struct, such as a vector field,
+                    // stays plain memory: nothing below it is retyped.
+                    if (as<IRPtrTypeBase>(addr->getDataType()) && !isAtomicStorage(getPointee(addr)))
+                        break;
                     if (auto ptrType = as<IRPtrTypeBase>(user->getDataType()))
                     {
-                        if (auto atomicValueType = makeAtomicStorageType(ptrType->getValueType()))
+                        auto vectors = user->getOp() == kIROp_FieldAddress ? VectorRetyping::None
+                                                                            : VectorRetyping::Any;
+                        if (auto atomicValueType =
+                                makeAtomicStorageType(ptrType->getValueType(), vectors))
                             user->setFullType(builder.getPtrType(atomicValueType, ptrType));
                     }
                     fixUses(user);
+                }
+                break;
+            case kIROp_SwizzledStore:
+                if (use == user->getOperands() && isAtomicStorage(getPointee(addr)))
+                {
+                    auto swizzledStore = as<IRSwizzledStore>(user);
+                    auto source = swizzledStore->getOperand(1);
+                    bool scalarSource = !as<IRVectorType>(source->getDataType());
+                    for (UInt i = 0; i < swizzledStore->getElementCount(); i++)
+                    {
+                        auto component = builder.emitElementAddress(
+                            addr,
+                            swizzledStore->getElementIndex(i));
+                        auto value = scalarSource ? source : builder.emitElementExtract(source, i);
+                        builder.emitAtomicStore(component, value, relaxedOrder());
+                    }
+                    user->removeAndDeallocate();
                 }
                 break;
             case kIROp_Load:
