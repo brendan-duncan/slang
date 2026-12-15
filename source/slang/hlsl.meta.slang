@@ -18540,11 +18540,29 @@ ${
 } // WaveActiveProduct/WaveActiveProductSum.
 $}
 
+// WGSL has no subgroupAllEqual: compare with the first active lane's value.
+__generic<T : __BuiltinType>
+__wgsl_extension(subgroups)
+[require(wgsl, subgroup_vote)]
+bool __wgslWaveActiveAllEqual(T value)
+{
+    __intrinsic_asm "subgroupAll(($0) == subgroupBroadcastFirst($0))";
+}
+
+__generic<T : __BuiltinType, let N : int>
+__wgsl_extension(subgroups)
+[require(wgsl, subgroup_vote)]
+bool __wgslWaveActiveAllEqual(vector<T,N> value)
+{
+    __intrinsic_asm "subgroupAll(all(($0) == subgroupBroadcastFirst($0)))";
+}
+
 /// @category wave
 __generic<T : __BuiltinType>
 __glsl_extension(GL_KHR_shader_subgroup_vote)
 __spirv_version(1.3)
-[require(cuda_glsl_hlsl_spirv, subgroup_vote)]
+__wgsl_extension(subgroups)
+[require(cuda_glsl_hlsl_spirv_wgsl, subgroup_vote)]
 bool WaveActiveAllEqual(T value)
 {
     __target_switch
@@ -18553,6 +18571,11 @@ bool WaveActiveAllEqual(T value)
         __intrinsic_asm "subgroupAllEqual($0)";
     case hlsl:
         __intrinsic_asm "WaveActiveAllEqual";
+    case wgsl:
+        // subgroupBroadcastFirst takes no bool.
+        if (__isBool<T>())
+            return __wgslWaveActiveAllEqual(__slang_noop_cast<bool>(value) ? 1u : 0u);
+        return __wgslWaveActiveAllEqual(value);
     case spirv:
         return spirv_asm
         {
@@ -18567,7 +18590,8 @@ bool WaveActiveAllEqual(T value)
 __generic<T : __BuiltinType, let N : int>
 __glsl_extension(GL_KHR_shader_subgroup_vote)
 __spirv_version(1.3)
-[require(cuda_glsl_hlsl_spirv, subgroup_vote)]
+__wgsl_extension(subgroups)
+[require(cuda_glsl_hlsl_spirv_wgsl, subgroup_vote)]
 bool WaveActiveAllEqual(vector<T,N> value)
 {
     __target_switch
@@ -18576,6 +18600,11 @@ bool WaveActiveAllEqual(vector<T,N> value)
         __intrinsic_asm "subgroupAllEqual($0)";
     case hlsl:
         __intrinsic_asm "WaveActiveAllEqual";
+    case wgsl:
+        // subgroupBroadcastFirst takes no bool.
+        if (__isBool<T>())
+            return __wgslWaveActiveAllEqual(select(__slang_noop_cast<vector<bool,N>>(value), vector<uint,N>(1u), vector<uint,N>(0u)));
+        return __wgslWaveActiveAllEqual(value);
     case spirv:
         return spirv_asm
         {
@@ -18697,12 +18726,14 @@ uint4 WaveActiveBallot(bool condition)
 }
 
 /// @category wave
-[require(cuda_glsl_hlsl_metal_spirv, subgroup_basic_ballot)]
+__wgsl_extension(subgroups)
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, subgroup_basic_ballot)]
 uint WaveActiveCountBits(bool value)
 {
     __target_switch
     {
     case hlsl: __intrinsic_asm "WaveActiveCountBits";
+    case wgsl: __intrinsic_asm "subgroupAdd(select(0u, 1u, $0))";
     case glsl:
     case spirv:
     case metal:
@@ -19888,11 +19919,13 @@ matrix<T, N, M> WaveShuffle(matrix<T, N, M> value, int lane)
 /// @category wave
 __glsl_extension(GL_KHR_shader_subgroup_ballot)
 __spirv_version(1.3)
-[require(cuda_glsl_hlsl_metal_spirv, subgroup_ballot)]
+__wgsl_extension(subgroups)
+[require(cuda_glsl_hlsl_metal_spirv_wgsl, subgroup_ballot)]
 uint WavePrefixCountBits(bool value)
 {
     __target_switch
     {
+    case wgsl: __intrinsic_asm "subgroupExclusiveAdd(select(0u, 1u, $0))";
     case glsl:
         __intrinsic_asm "subgroupBallotExclusiveBitCount(subgroupBallot($0))";
     case hlsl: __intrinsic_asm "WavePrefixCountBits($0)";
