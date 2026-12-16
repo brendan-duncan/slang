@@ -16,7 +16,8 @@
 // Element and layout types pass through generic specialization and interface witnesses.
 // Returning views through noinline helpers also exercises the prelude struct call ABI.
 // The matrix element makes HLSL reconstruct its buffer type to preserve row-major storage.
-// float3x2 has the same 24-byte stride under scalar layout and WGSL's native matrix layout.
+// float3x2 has the same 24-byte stride under scalar layout and WGSL's native matrix layout. WGSL
+// storage buffers with the scalar layout store matrices as arrays of scalars (4-byte alignment).
 interface IBufferViews
 {
     associatedtype Element;
@@ -93,10 +94,10 @@ void computeMain()
 // HLSL-DAG: RWStructuredBuffer<
 // HLSL: computeMain
 // SPIRV: OpEntryPoint GLCompute
-// WGSL-DAG: var<storage, read> input{{[_0-9]*}} : array<mat3x2<f32>>;
-// WGSL-DAG: var<storage, read_write> copied{{[_0-9]*}} : array<mat3x2<f32>>;
+// WGSL-DAG: var<storage, read> input{{[_0-9]*}} : array<_MatrixStorage_float3x2_scalar{{[_0-9]*}}>;
+// WGSL-DAG: var<storage, read_write> copied{{[_0-9]*}} : array<_MatrixStorage_float3x2_scalar{{[_0-9]*}}>;
 // WGSL: fn copyThroughWitness
-// WGSL: copied{{[_0-9]*}}[{{.*}}] =
+// WGSL: copied{{[_0-9]*}}[{{.*}}]{{(\.data[_0-9]*)?}} =
 // WGSL: arrayLength(&input
 // METAL: struct _MatrixStorage_float3x2natural
 // METAL: array<packed_float2, int(3)> data
