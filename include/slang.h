@@ -6157,6 +6157,13 @@ SLANG_EXTERN_C SLANG_API slang::IModule* slang_loadModuleFromSource(
     size_t sourceSize,
     ISlangBlob** outDiagnostics = nullptr);
 
+/** Whether preprocessing a module's own source tested a macro: `defined`, `#ifdef`, `#ifndef`, or
+ * an identifier that may name a macro, whether or not it was defined (`#define` and `#undef` do not
+ * test it). A module that never tested a macro would be the same with any other value for it.
+ * @return 1 if it did, 0 if it did not, -1 for a null argument.
+ */
+SLANG_EXTERN_C SLANG_API int slang_wasMacroQueried(slang::IModule* module, const char* macroName);
+
 /** Load a module from IR data.
  * @param session The session to load the module into.
  * @param moduleName Name of the module to load.

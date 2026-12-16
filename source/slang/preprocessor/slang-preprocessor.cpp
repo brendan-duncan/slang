@@ -39,6 +39,11 @@ void PreprocessorHandler::handleFileDependency(SourceFile* sourceFile)
     SLANG_UNUSED(sourceFile);
 }
 
+void PreprocessorHandler::handleMacroQueried(Name* name)
+{
+    SLANG_UNUSED(name);
+}
+
 // In order to simplify the naming scheme, we will nest the implementaiton of the
 // preprocessor under an additional namesspace, so taht we can have, e.g.,
 // `MacroDefinition` instead of `PreprocessorMacroDefinition`.
@@ -1459,6 +1464,14 @@ static MacroDefinition* LookupMacro(Environment* environment, Name* name)
     return NULL;
 }
 
+// As `LookupMacro`, for a lookup that tests the name (see `PreprocessorHandler::handleMacroQueried`).
+static MacroDefinition* QueryMacro(Preprocessor* preprocessor, Name* name)
+{
+    if (preprocessor->handler)
+        preprocessor->handler->handleMacroQueried(name);
+    return LookupMacro(&preprocessor->globalEnv, name);
+}
+
 bool MacroInvocation::isBusy(MacroDefinition* macro, MacroInvocation* duringMacroInvocation)
 {
     for (auto busyMacroInvocation = duringMacroInvocation; busyMacroInvocation;
@@ -1546,7 +1559,7 @@ bool ExpansionInputStream::_resplitArgsExpandingObjectLikeMacros(
         {
             if (token.getTypeTag() == TokenType::Identifier)
             {
-                auto macro = LookupMacro(&preprocessor->globalEnv, token.getName());
+                auto macro = QueryMacro(preprocessor, token.getName());
                 // A macro being expanded where the invocation was read stays as written (a self-referencing DOTS
                 // property macro: UnityDOTSInstancing.hlsl).
                 bool selfReferencing = false;
@@ -1792,7 +1805,7 @@ void ExpansionInputStream::_maybeBeginMacroInvocation()
         // invocation.
         //
         Name* name = token.getName();
-        MacroDefinition* macro = LookupMacro(&preprocessor->globalEnv, name);
+        MacroDefinition* macro = QueryMacro(preprocessor, name);
         if (!macro)
         {
             return;
@@ -2847,10 +2860,10 @@ static SourceLoc PeekLoc(PreprocessorDirectiveContext* context)
 }
 
 // Wrapper to look up a macro in the context of a directive.
+// For `defined`, `#ifdef` and `#ifndef`, which test the name.
 static MacroDefinition* LookupMacro(PreprocessorDirectiveContext* context, Name* name)
 {
-    auto preprocessor = context->m_preprocessor;
-    return LookupMacro(&preprocessor->globalEnv, name);
+    return QueryMacro(context->m_preprocessor, name);
 }
 
 // Determine if we have read everything on the directive's line.

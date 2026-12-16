@@ -294,6 +294,10 @@ protected:
         m_translationUnit->addIncludedSourceFileIfNotExist(sourceFile);
     }
 
+    // The macro names the module's preprocessing tested, so an application can tell whether the
+    // module would be the same with other values for macros it never tested.
+    void handleMacroQueried(Name* name) SLANG_OVERRIDE { m_module->addQueriedMacro(name); }
+
     // The second task that this handler deals with is detecting
     // whether any macro values were set in a given source file
     // that are semantically relevant to other stages of compilation.

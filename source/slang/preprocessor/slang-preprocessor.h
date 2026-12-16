@@ -30,6 +30,10 @@ struct PreprocessorHandler
 {
     virtual void handleEndOfTranslationUnit(Preprocessor* preprocessor);
     virtual void handleFileDependency(SourceFile* sourceFile);
+    /// A macro name was tested or expanded (`defined`, `#ifdef`, `#ifndef`, or an identifier that
+    /// may name a macro), whether or not a macro of that name is defined. `#define` and `#undef`
+    /// do not test the name.
+    virtual void handleMacroQueried(Name* name);
 };
 
 /// Description of a preprocessor options/dependencies

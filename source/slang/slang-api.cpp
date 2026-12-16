@@ -1424,6 +1424,15 @@ SLANG_EXTERN_C SLANG_API slang::IModule* slang_loadModuleFromSource(
     return session->loadModuleFromSource(moduleName, path, sourceBlob, outDiagnostics);
 }
 
+SLANG_EXTERN_C SLANG_API int slang_wasMacroQueried(slang::IModule* module, const char* macroName)
+{
+    if (!module || !macroName)
+        return -1;
+    auto internalModule = Slang::asInternal(module);
+    auto name = internalModule->getLinkage()->getNamePool()->tryGetName(Slang::String(macroName));
+    return name && internalModule->wasMacroQueried(name) ? 1 : 0;
+}
+
 SLANG_EXTERN_C SLANG_API slang::IModule* slang_loadModuleFromIRBlob(
     slang::ISession* session,
     const char* moduleName,

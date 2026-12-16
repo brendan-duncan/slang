@@ -337,6 +337,13 @@ public:
     void addFileDependency(SourceFile* sourceFile);
 
     void clearFileDependency() { m_fileDependencyList.clear(); }
+
+    /// Record that preprocessing this module's source tested the macro `name`.
+    void addQueriedMacro(Name* name) { m_queriedMacros.add(name); }
+
+    /// Whether preprocessing this module's source tested the macro `name` (see
+    /// `PreprocessorHandler::handleMacroQueried`).
+    bool wasMacroQueried(Name* name) const { return m_queriedMacros.contains(name); }
     /// Set the AST for this module.
     ///
     /// This should only be called once, during creation of the module.
@@ -497,6 +504,9 @@ private:
 
     // List of source files this module depends on
     FileDependencyList m_fileDependencyList;
+
+    // The macro names preprocessing this module's source tested.
+    HashSet<Name*> m_queriedMacros;
 
     // Entry points that were defined in this module
     //
