@@ -4187,6 +4187,11 @@ protected:
         // IRStructType.
         for (auto field : structType->getFields())
         {
+            // A field with no data, such as a `Conditional` that is off, takes no slot. Its
+            // semantic is still canonicalized, but counting it would move a present field that
+            // shares its semantic to the next free index.
+            const bool takesSlot = !isEmptyType(field->getFieldType());
+
             auto key = field->getKey();
             if (auto semanticDecoration = key->findDecoration<IRSemanticDecoration>())
             {
@@ -4218,12 +4223,16 @@ protected:
                 semanticDecoration->removeAndDeallocate();
                 semanticDecoration = newDecoration;
 
-                auto& semanticUse =
-                    usedSemanticIndexSemanticDecor[semanticDecoration->getSemanticName()];
-                if (semanticUse.find(semanticDecoration->getSemanticIndex()) != semanticUse.end())
-                    overlappingSemanticsDecor.add(semanticDecoration);
-                else
-                    semanticUse.insert(semanticDecoration->getSemanticIndex());
+                if (takesSlot)
+                {
+                    auto& semanticUse =
+                        usedSemanticIndexSemanticDecor[semanticDecoration->getSemanticName()];
+                    if (semanticUse.find(semanticDecoration->getSemanticIndex()) !=
+                        semanticUse.end())
+                        overlappingSemanticsDecor.add(semanticDecoration);
+                    else
+                        semanticUse.insert(semanticDecoration->getSemanticIndex());
+                }
             }
             if (auto layoutDecor = key->findDecoration<IRLayoutDecoration>())
             {
@@ -4231,6 +4240,8 @@ protected:
                 // semantics
                 layoutDecor = _simplifyUserSemanticNames(builder, layoutDecor);
                 oldLayoutDecorToNew[layoutDecor] = layoutDecor;
+                if (!takesSlot)
+                    continue;
                 auto layout = layoutDecor->getLayout();
                 for (auto attr : layout->getAllAttrs())
                 {
