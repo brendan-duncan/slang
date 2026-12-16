@@ -1828,6 +1828,39 @@ bool SemanticsVisitor::_coerce(
                 getASTBuilder()->getBuiltinTypeCoercionWitness(fromType, toType);
     };
 
+    // DXC truncates a vector implicitly to a shorter one (`float3 n = input.normalWS` with a half4 normalWS, URP
+    // SpeedTree7CommonPasses.hlsl:108), with a warning; Slang does not. The shader harness compiles a Unity pass's text,
+    // which DXC accepts, with SLANG_EXPAND_PASTE_OPERANDS=1: there the leading components are taken, then converted.
+    if (getenv("SLANG_EXPAND_PASTE_OPERANDS") && getenv("SLANG_EXPAND_PASTE_OPERANDS")[0] == '1')
+    {
+        auto toVec = as<VectorExpressionType>(toType);
+        auto fromVec = as<VectorExpressionType>(fromType.type);
+        auto toCount = toVec ? as<ConstantIntVal>(toVec->getElementCount()) : nullptr;
+        auto fromCount = fromVec ? as<ConstantIntVal>(fromVec->getElementCount()) : nullptr;
+        if (toCount && fromCount && fromCount->getValue() > toCount->getValue() && toCount->getValue() >= 1)
+        {
+            auto truncatedType = m_astBuilder->getVectorType(fromVec->getElementType(), toVec->getElementCount());
+            Expr* truncated = nullptr;
+            if (fromExpr)
+            {
+                auto swizzle = m_astBuilder->create<SwizzleExpr>();
+                swizzle->loc = fromExpr->loc;
+                swizzle->base = fromExpr;
+                for (IntegerLiteralValue i = 0; i < toCount->getValue(); i++)
+                    swizzle->elementIndices.add((uint32_t)i);
+                swizzle->type = QualType(truncatedType);
+                truncated = swizzle;
+            }
+            ConversionCost innerCost = kConversionCost_None;
+            if (_coerce(site, toType, outToExpr, QualType(truncatedType), truncated, sink, &innerCost, outWitnessOfConversion))
+            {
+                if (outCost)
+                    *outCost = innerCost + kConversionCost_GeneralConversion;
+                return true;
+            }
+        }
+    }
+
 
     // If we are about to try and coerce an overloaded expression,
     // then we should start by trying to resolve the ambiguous reference
