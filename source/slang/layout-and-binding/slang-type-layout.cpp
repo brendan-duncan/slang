@@ -6765,49 +6765,58 @@ void TypeLayoutContext::buildExternTypeMap()
 {
     externTypeMap.emplace();
 
-    HashSet<String> externNames;
-    Dictionary<String, DeclRefType*> allTypes;
-
-    // Traverse the AST and keep track of all extern names and all type definitions
-    // We'll match them up later
-    auto processDecl = [&](auto&& go, Decl* decl) -> void
+    // An extern type is matched with the type of the same mangled name. A program has few extern types, but its
+    // modules declare thousands of others: mangling each of them (and making its DeclRefType) for every program
+    // layout took most of the layout's time. So the names of the extern declarations are collected first, and
+    // only declarations with one of those simple names are mangled and compared.
+    auto isExternDecl = [](Decl* decl)
+    { return decl->hasModifier<ExternAttribute>() || decl->hasModifier<ExternModifier>(); };
+    auto forEachDecl = [&](auto&& visit)
     {
-        if (auto genericDecl = as<GenericDecl>(decl))
-            decl = genericDecl->inner;
-        const auto isExtern =
-            decl->hasModifier<ExternAttribute>() || decl->hasModifier<ExternModifier>();
-
-        if (auto declRefType = as<DeclRefType>(DeclRefType::create(astBuilder, decl)))
+        auto go = [&](auto&& self, Decl* decl) -> void
         {
-            String mangledName = getMangledName(astBuilder, decl);
-
-            if (isExtern)
+            if (auto genericDecl = as<GenericDecl>(decl))
+                decl = genericDecl->inner;
+            visit(decl);
+            if (auto scopeDecl = isStaticScopeDecl(decl))
             {
-                externNames.add(mangledName);
+                for (auto member : scopeDecl->getDirectMemberDecls())
+                    self(self, member);
             }
-            else
-            {
-                allTypes[mangledName] = declRefType;
-            }
-        }
-
-        if (auto scopeDecl = isStaticScopeDecl(decl))
+        };
+        for (const auto& m : programLayout->getProgram()->getModuleDependencies())
         {
-            for (auto member : scopeDecl->getDirectMemberDecls())
-            {
+            for (auto member : m->getModuleDecl()->getDirectMemberDecls())
                 go(go, member);
-            }
         }
     };
 
-    for (const auto& m : programLayout->getProgram()->getModuleDependencies())
-    {
-        const auto& ast = m->getModuleDecl();
-        for (auto member : ast->getDirectMemberDecls())
+    HashSet<Name*> externSimpleNames;
+    forEachDecl(
+        [&](Decl* decl)
         {
-            processDecl(processDecl, member);
-        }
-    }
+            if (isExternDecl(decl))
+                externSimpleNames.add(decl->getName());
+        });
+    if (externSimpleNames.getCount() == 0)
+        return;
+
+    HashSet<String> externNames;
+    Dictionary<String, DeclRefType*> allTypes;
+    forEachDecl(
+        [&](Decl* decl)
+        {
+            if (!externSimpleNames.contains(decl->getName()))
+                return;
+            if (auto declRefType = as<DeclRefType>(DeclRefType::create(astBuilder, decl)))
+            {
+                String mangledName = getMangledName(astBuilder, decl);
+                if (isExternDecl(decl))
+                    externNames.add(mangledName);
+                else
+                    allTypes[mangledName] = declRefType;
+            }
+        });
 
     // Only keep the types that have matching extern declarations
     for (const auto& externName : externNames)
