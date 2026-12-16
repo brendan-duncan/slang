@@ -1132,6 +1132,79 @@ static bool collectReadFields(IRInst* var, HashSet<IRInst*>& readFields, List<Ke
     return true;
 }
 
+// Whether field `field` of local variable `var` is accessed only by loads and stores through its field addresses.
+static bool fieldOnlyLoadedAndStored(IRInst* var, IRInst* field)
+{
+    for (auto use = var->firstUse; use; use = use->nextUse)
+    {
+        auto address = as<IRFieldAddress>(use->getUser());
+        if (!address || address->getField() != field)
+            continue;
+        for (auto addressUse = address->firstUse; addressUse; addressUse = addressUse->nextUse)
+        {
+            auto user = addressUse->getUser();
+            auto load = as<IRLoad>(user);
+            auto store = as<IRStore>(user);
+            if (!(load && load->getPtr() == address) && !(store && store->getPtr() == address))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Whether the value `store` writes into field `field` of local variable `var` can be read: some path from the store
+// reaches a load of the field (or a whole load of the variable) before the field or the variable is written again.
+static bool fieldStoreIsRead(IRStore* store, IRInst* var, IRInst* field)
+{
+    auto isField = [&](IRInst* ptr) {
+        auto address = as<IRFieldAddress>(ptr);
+        return address && address->getBase() == var && address->getField() == field;
+    };
+    // 1: read, 0: written again, -1: neither before the end of the block.
+    auto scan = [&](IRInst* first) {
+        for (auto inst = first; inst; inst = inst->getNextInst())
+        {
+            if (auto load = as<IRLoad>(inst))
+            {
+                if (load->getPtr() == var || isField(load->getPtr()))
+                    return 1;
+            }
+            else if (auto later = as<IRStore>(inst))
+            {
+                if (later->getPtr() == var || isField(later->getPtr()))
+                    return 0;
+            }
+        }
+        return -1;
+    };
+    auto block = as<IRBlock>(store->getParent());
+    if (!block)
+        return true;
+    const int first = scan(store->getNextInst());
+    if (first >= 0)
+        return first == 1;
+    HashSet<IRBlock*> visited;
+    List<IRBlock*> work;
+    for (auto succ : block->getSuccessors())
+        work.add(succ);
+    while (work.getCount())
+    {
+        auto next = work.getLast();
+        work.removeLast();
+        if (visited.contains(next))
+            continue;
+        visited.add(next);
+        const int r = scan(next->getFirstChild());
+        if (r == 1)
+            return true;
+        if (r == 0)
+            continue;
+        for (auto succ : next->getSuccessors())
+            work.add(succ);
+    }
+    return false;
+}
+
 // Stores into a field of a local struct variable that nothing reads (collectReadFields). An `inout` parameter after
 // inlining is like this (`TerrainInstancing(input.positionOS, input.normalOS, input.uv0)`, then a whole `input` passed on
 // whose normal no one reads), or a struct filled for a callee that reads only some fields (URP MetaPass's UnityMetaInput
@@ -1159,7 +1232,12 @@ static bool removeDeadFieldStores(IRModule* module)
                 continue;
             for (auto& entry : fieldStores)
             {
-                if (!readFields.contains(entry.key))
+                // A field read somewhere can still be stored after its last read: the uv that URP's
+                // ApplyPerPixelDisplacement (LitDepthNormalsPass.hlsl:101-103) writes back into `input` after sampling
+                // with it, unread without _NORMALMAP. That store keeps the parallax sample; DXC removes it.
+                const bool dead = !readFields.contains(entry.key) ||
+                    (fieldOnlyLoadedAndStored(var, entry.key) && !fieldStoreIsRead(as<IRStore>(entry.value), var, entry.key));
+                if (dead)
                 {
                     entry.value->removeAndDeallocate();
                     changed = true;
