@@ -201,6 +201,11 @@ struct InputStream
 
     MacroInvocation* getFirstBusyMacroInvocation() { return m_firstBusyMacroInvocation; }
 
+    void setFirstBusyMacroInvocation(MacroInvocation* invocation)
+    {
+        m_firstBusyMacroInvocation = invocation;
+    }
+
     virtual SourceLoc findNextLineEndImpl(SourceLoc from, UInt& lineCount) const = 0;
 
 protected:
@@ -2489,6 +2494,12 @@ void MacroInvocation::_initCurrentOpStream()
             auto tokenReader = _getArgTokens(paramIndex);
             PretokenizedInputStream* stream =
                 new PretokenizedInputStream(m_preprocessor, tokenReader);
+
+            // The argument is expanded in the context of the invocation site: a macro that
+            // was busy where the arguments were read stays busy while they are expanded.
+            // Without this, `#define X F(X)` expands `X` inside its own argument forever.
+            //
+            stream->setFirstBusyMacroInvocation(m_nextBusyMacroInvocation);
 
             // The only interesting addition to the unexpanded case is that we wrap
             // the stream that "plays back" the argument tokens with a stream that
