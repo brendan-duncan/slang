@@ -439,7 +439,17 @@ slang::IModule* Linkage::loadModuleFromBlob(
             pathStr = sourceDigest.toString();
         }
         auto pathInfo = PathInfo::makeFromString(pathStr);
-        if (File::exists(pathStr))
+        // A binary module gets the identity an `import` of the same path would find it under, through the
+        // session's file system: otherwise an `import` resolving to its source does not find it and loads
+        // that module a second time.
+        PathInfo foundPathInfo;
+        IncludeSystem includeSystem(&getSearchDirectories(), getFileSystemExt(), getSourceManager());
+        if (blobType == ModuleBlobType::IR &&
+            SLANG_SUCCEEDED(includeSystem.findFile(pathStr, String(), foundPathInfo)))
+        {
+            pathInfo = foundPathInfo;
+        }
+        else if (File::exists(pathStr))
         {
             String cannonicalPath;
             if (SLANG_SUCCEEDED(Path::getCanonical(pathStr, cannonicalPath)))
