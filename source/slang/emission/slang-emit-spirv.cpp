@@ -5646,13 +5646,7 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
             break;
         case kIROp_ConstexprSelect:
         case kIROp_Select:
-            result = emitInst(
-                parent,
-                inst,
-                SpvOpSelect,
-                inst->getFullType(),
-                kResultID,
-                OperandsOf(inst));
+            result = emitSelect(parent, inst);
             break;
         case kIROp_GetStringHash:
             result = emitGetStringHash(inst);
@@ -10305,6 +10299,35 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
                 emitOperand(reduceSum->getOffset());
                 emitOperand(reduceSum->getValue());
             });
+    }
+
+    // Before SPIR-V 1.4, OpSelect on vectors needs a condition with as many components. select()
+    // and ?: also take a scalar condition with vector operands, so the scalar is splatted.
+    SpvInst* emitSelect(SpvInstParent* parent, IRInst* inst)
+    {
+        auto condition = inst->getOperand(0);
+        auto vectorType = as<IRVectorType>(inst->getDataType());
+        if (vectorType && !isSpirv14OrLater() && !as<IRVectorType>(condition->getDataType()))
+        {
+            auto conditions =
+                emitSplat(parent, nullptr, condition, getIntVal(vectorType->getElementCount()));
+            return emitInst(
+                parent,
+                inst,
+                SpvOpSelect,
+                inst->getFullType(),
+                kResultID,
+                conditions,
+                inst->getOperand(1),
+                inst->getOperand(2));
+        }
+        return emitInst(
+            parent,
+            inst,
+            SpvOpSelect,
+            inst->getFullType(),
+            kResultID,
+            OperandsOf(inst));
     }
 
     SpvInst* emitSplat(SpvInstParent* parent, IRInst* inst, IRInst* scalar, IRIntegerValue numElems)
