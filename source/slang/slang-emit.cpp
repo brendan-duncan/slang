@@ -1063,6 +1063,22 @@ static bool removeWriteOnlyLocalVars(IRModule* module)
             changed = true;
         }
     }
+    // Static globals that are only written are dead too: core's SetupDOTSSHCoeffs (UnityDOTSInstancing.hlsl:738-763,
+    // run by UNITY_SETUP_INSTANCE_ID under DOTS) stores URP's _AmbientProbeSH into statics that a depth or shadow pass
+    // never reads, and the stores kept GlobalShaderVariables bound in the DXIL `used` flag and the Metal output.
+    List<IRGlobalVar*> globals;
+    for (auto inst : module->getGlobalInsts())
+        if (auto global = as<IRGlobalVar>(inst))
+            globals.add(global);
+    for (auto global : globals)
+    {
+        List<IRInst*> stores;
+        if (!collectWriteOnlyStores(global, stores) || stores.getCount() == 0)
+            continue;
+        for (auto store : stores)
+            store->removeAndDeallocate();
+        changed = true;
+    }
     return changed;
 }
 
