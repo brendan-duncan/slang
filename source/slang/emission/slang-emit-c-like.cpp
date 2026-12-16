@@ -5864,8 +5864,10 @@ void CLikeSourceEmitter::computeEmitActions(IRModule* module, List<EmitAction>& 
 
         if (as<IRType>(inst))
         {
-            // Don't emit a type unless it is actually used or is marked exported.
-            if (!inst->findDecoration<IRHLSLExportDecoration>())
+            // Don't emit a type unless it is actually used or is marked exported. WGSL has no
+            // linking, so an export means nothing there (and an empty struct is invalid WGSL).
+            if (!inst->findDecoration<IRHLSLExportDecoration>() ||
+                getTarget() == CodeGenTarget::WGSL)
                 continue;
         }
 
