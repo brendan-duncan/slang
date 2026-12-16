@@ -1379,6 +1379,7 @@ enum class PseudoASTNodeType
     None,
     ImportedModule,
     ImportedDecl,
+    ImportedDeclParent,
 };
 
 // All valid `ASTNodeType`s will be non-negative integers,
@@ -1432,6 +1433,14 @@ void ASTSerialReadContext::handleASTNode(ASTSerializer const& serializer, NodeBa
     case PseudoASTNodeType::ImportedDecl:
         outNode = _readImportedDecl(serializer);
         return;
+
+    case PseudoASTNodeType::ImportedDeclParent:
+        {
+            Decl* member = nullptr;
+            serialize(serializer, member);
+            outNode = member ? member->parentDecl : nullptr;
+            return;
+        }
     }
 
     // Next we check whether the `typeTag`
@@ -1524,6 +1533,42 @@ ModuleDecl* ASTSerialReadContext::_readImportedModule(ASTSerializer const& seria
 // and the mangled name of the specific declaration.
 //
 
+// Different declarations can have the same mangled name, such as the two
+// `__generic<T> extension vector<T, 4>` in the core module, and
+// `Module::findExportedDeclByMangledName` returns only the first of them.
+// Such a declaration is written as the parent of a member that the reader
+// can find by its own mangled name.
+//
+static bool _isFoundByMangledName(Module* module, Decl* decl)
+{
+    auto mangledName = getMangledName(getCurrentASTBuilder(), decl);
+    return module->findExportedDeclByMangledName(mangledName.getUnownedSlice()) == decl;
+}
+
+static Decl* _findMemberLeadingToDecl(Module* module, Decl* decl, int depth)
+{
+    auto leadsToDecl = [&](Decl* member)
+    {
+        return member && member->parentDecl == decl &&
+               (_isFoundByMangledName(module, member) ||
+                (depth > 0 && _findMemberLeadingToDecl(module, member, depth - 1)));
+    };
+    if (auto genericDecl = as<GenericDecl>(decl))
+    {
+        if (leadsToDecl(genericDecl->inner))
+            return genericDecl->inner;
+    }
+    if (auto containerDecl = as<ContainerDecl>(decl))
+    {
+        for (auto member : containerDecl->getDirectMemberDecls())
+        {
+            if (leadsToDecl(member))
+                return member;
+        }
+    }
+    return nullptr;
+}
+
 void ASTSerialWriteContext::_writeImportedDecl(
     ASTSerializer const& serializer,
     Decl* decl,
@@ -1531,6 +1576,19 @@ void ASTSerialWriteContext::_writeImportedDecl(
 {
     ASTNodeType type = _getAsASTNodeType(PseudoASTNodeType::ImportedDecl);
     auto mangledName = getMangledName(getCurrentASTBuilder(), decl);
+
+    auto importedFromModule = importedFromModuleDecl->module;
+    if (importedFromModule &&
+        importedFromModule->findExportedDeclByMangledName(mangledName.getUnownedSlice()) != decl)
+    {
+        if (Decl* member = _findMemberLeadingToDecl(importedFromModule, decl, 2))
+        {
+            ASTNodeType parentType = _getAsASTNodeType(PseudoASTNodeType::ImportedDeclParent);
+            serialize(serializer, parentType);
+            serialize(serializer, member);
+            return;
+        }
+    }
 
     serialize(serializer, type);
     serialize(serializer, importedFromModuleDecl);
