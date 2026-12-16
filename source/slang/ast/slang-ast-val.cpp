@@ -1966,6 +1966,56 @@ Val* PolynomialIntVal::_substituteImplOverride(
     return this;
 }
 
+Val* PolynomialIntVal::_linkTimeResolveOverride(Dictionary<String, IntVal*>& map)
+{
+    auto astBuilder = getCurrentASTBuilder();
+    bool changed = false;
+    PolynomialIntValBuilder builder(astBuilder);
+    builder.constantTerm = getConstantTerm();
+    for (auto term : getTerms())
+    {
+        IntegerLiteralValue resolvedConstFactor = term->getConstFactor();
+        List<PolynomialIntValFactor*> resolvedParamFactors;
+        for (auto factor : term->getParamFactors())
+        {
+            auto resolved = as<IntVal>(factor->getParam()->linkTimeResolve(map));
+            if (!resolved)
+                resolved = factor->getParam();
+            if (resolved != factor->getParam())
+                changed = true;
+            if (auto constantVal = as<ConstantIntVal>(resolved))
+            {
+                for (IntegerLiteralValue i = 0; i < factor->getPower(); i++)
+                    resolvedConstFactor *= constantVal->getValue();
+            }
+            else
+            {
+                resolvedParamFactors.add(
+                    astBuilder->getOrCreate<PolynomialIntValFactor>(resolved, factor->getPower()));
+            }
+        }
+        if (resolvedParamFactors.getCount() == 0)
+        {
+            builder.constantTerm += resolvedConstFactor;
+            continue;
+        }
+        if (resolvedParamFactors.getCount() == 1 && resolvedParamFactors[0]->getPower() == 1)
+        {
+            if (auto polyTerm = as<PolynomialIntVal>(resolvedParamFactors[0]->getParam()))
+            {
+                builder.addToPolynomialTerm(polyTerm, resolvedConstFactor);
+                continue;
+            }
+        }
+        builder.terms.add(astBuilder->getOrCreate<PolynomialIntValTerm>(
+            resolvedConstFactor,
+            resolvedParamFactors.getArrayView()));
+    }
+    if (!changed)
+        return this;
+    return builder.getIntVal(getType());
+}
+
 IntVal* PolynomialIntVal::neg(ASTBuilder* astBuilder, IntVal* base)
 {
     PolynomialIntValBuilder builder(astBuilder);
