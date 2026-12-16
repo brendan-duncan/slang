@@ -914,6 +914,326 @@ static bool markAllFunctionsForceInline(IRModule* module)
     return markFunctionsForceInline(module, -1);
 }
 
+// Marks [ForceInline] every ordinary function whose body is only `return <constant>`, so that a branch on
+// it folds before entry-point parameters are collected and before reflection decides which parameters are
+// used. Link-time switches have this form once linked (`extern bool KW_IsEnabled() { return false; }`, or
+// the `export` that replaces it), and so do wrappers over them once those are inlined. Without it, Metal and
+// WGSL keep the disabled code and bind its resources, and reflection reports those resources as used on
+// every target (SPIR-V drops the code only in spirv-opt). Returns whether any function was marked.
+// Folds a scalar bool `and`/`or` with a constant operand (`and(false, x)` is false, `and(true, x)` is x).
+// `and(bool, bool)` lowers to a bitwise and, which the peephole folds only for integers:
+// `and(KW_IsEnabled(), x)` must fold like `KW_IsEnabled() && x` once the switch is inlined. Returns
+// whether anything changed.
+// 1 or 0 when `cond` is a constant bool, or a vector of one constant bool in every component (`bool4(false)`, the
+// condition of a vector select over a constant: URP MetallicSpecGloss.slang:59); -1 otherwise.
+static int constantCondition(IRInst* cond)
+{
+    if (auto lit = as<IRBoolLit>(cond))
+        return lit->getValue() ? 1 : 0;
+    if (cond->getOp() == kIROp_MakeVectorFromScalar)
+        return constantCondition(cond->getOperand(0));
+    if (cond->getOp() == kIROp_MakeVector && cond->getOperandCount() > 0)
+    {
+        int first = constantCondition(cond->getOperand(0));
+        if (first < 0)
+            return -1;
+        for (UInt i = 1; i < cond->getOperandCount(); i++)
+            if (constantCondition(cond->getOperand(i)) != first)
+                return -1;
+        return first;
+    }
+    return -1;
+}
+
+static bool foldConstantLogicalOps(IRModule* module)
+{
+    bool changed = false;
+    IRBuilder builder(module);
+    List<IRInst*> work;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        for (auto block : func->getBlocks())
+            for (auto child : block->getChildren())
+                if ((child->getOp() == kIROp_And || child->getOp() == kIROp_Or ||
+                     child->getOp() == kIROp_BitAnd || child->getOp() == kIROp_BitOr) &&
+                    as<IRBoolType>(child->getDataType()) && child->getOperandCount() == 2)
+                    work.add(child);
+    }
+    for (auto inst : work)
+    {
+        bool isAnd = inst->getOp() == kIROp_And || inst->getOp() == kIROp_BitAnd;
+        IRInst* replacement = nullptr;
+        for (UInt i = 0; i < 2 && !replacement; i++)
+        {
+            auto lit = as<IRBoolLit>(inst->getOperand(i));
+            if (!lit)
+                continue;
+            // and(false, x) = false, or(true, x) = true; and(true, x) = x, or(false, x) = x.
+            if (lit->getValue() != isAnd)
+                replacement = builder.getBoolValue(!isAnd);
+            else
+                replacement = inst->getOperand(1 - i);
+        }
+        if (!replacement)
+            continue;
+        inst->replaceUsesWith(replacement);
+        inst->removeAndDeallocate();
+        changed = true;
+    }
+    // select(c, a, b) with a constant scalar condition is the chosen operand. SCCP folds it only when that operand is a
+    // constant too, so `select(false, tex.Sample(...), x)` kept the sample (URP Emission.slang, Shadows.slang).
+    List<IRInst*> selects;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        for (auto block : func->getBlocks())
+            for (auto child : block->getChildren())
+                if (child->getOp() == kIROp_Select && constantCondition(child->getOperand(0)) >= 0)
+                    selects.add(child);
+    }
+    for (auto inst : selects)
+    {
+        auto chosen = inst->getOperand(constantCondition(inst->getOperand(0)) == 1 ? 1 : 2);
+        if (!chosen->getDataType() || !inst->getDataType() || chosen->getDataType() != inst->getDataType())
+            continue;
+        inst->replaceUsesWith(chosen);
+        inst->removeAndDeallocate();
+        changed = true;
+    }
+    return changed;
+}
+
+// Whether every use of `addr` (a local variable, or a field/element address into one) writes through it: then
+// nothing reads what is stored there. Collects those stores.
+static bool collectWriteOnlyStores(IRInst* addr, List<IRInst*>& stores)
+{
+    for (auto use = addr->firstUse; use; use = use->nextUse)
+    {
+        auto user = use->getUser();
+        switch (user->getOp())
+        {
+        case kIROp_Store:
+            // The address stored as a value escapes.
+            if (as<IRStore>(user)->getPtr() != addr)
+                return false;
+            stores.add(user);
+            break;
+        case kIROp_FieldAddress:
+        case kIROp_GetElementPtr:
+            if (user->getOperand(0) != addr || !collectWriteOnlyStores(user, stores))
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+// A local variable that is only written is dead, with its stores. SSA promotes a variable only when every store writes
+// it whole (slang-ir-ssa.cpp, isPromotableVar), so a struct built field by field (`o.depth = Load(...)`) stays a variable;
+// when inlining and folding later remove its only read, the stores remain (a store always counts as a side effect) and
+// keep the texture loads they store. DXC removes them.
+static bool removeWriteOnlyLocalVars(IRModule* module)
+{
+    bool changed = false;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        List<IRVar*> vars;
+        for (auto block : func->getBlocks())
+            for (auto child : block->getChildren())
+                if (auto var = as<IRVar>(child))
+                    vars.add(var);
+        for (auto var : vars)
+        {
+            List<IRInst*> stores;
+            const bool wo = collectWriteOnlyStores(var, stores);
+            if (!wo || stores.getCount() == 0)
+                continue;
+            for (auto store : stores)
+                store->removeAndDeallocate();
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// Stores into a field of a local struct variable that nothing reads: the variable is read whole only by loads whose values
+// are used only through field extracts, and field by field through field addresses. An `inout` parameter after inlining
+// is like this (`TerrainInstancing(input.positionOS, input.normalOS, input.uv0)`, then a whole `input` passed on whose
+// normal no one reads): the store keeps the texture load it stores, which DXC removes.
+// The fields of the struct in local variable `var` that some read takes: through field addresses, field extracts of whole
+// loads, and loads stored whole into another local variable (a struct copied before an inlined call takes it), whose
+// own reads count. False when a use is anything else (the variable escapes, or a whole value is used as a whole).
+static bool collectReadFields(IRInst* var, HashSet<IRInst*>& readFields, List<KeyValuePair<IRInst*, IRInst*>>* fieldStores,
+                              HashSet<IRInst*>& visiting)
+{
+    if (visiting.contains(var))
+        return true;
+    visiting.add(var);
+    for (auto use = var->firstUse; use; use = use->nextUse)
+    {
+        auto user = use->getUser();
+        if (auto load = as<IRLoad>(user))
+        {
+            for (auto loadUse = load->firstUse; loadUse; loadUse = loadUse->nextUse)
+            {
+                auto loadUser = loadUse->getUser();
+                if (auto extract = as<IRFieldExtract>(loadUser))
+                {
+                    if (extract->getBase() != load)
+                        return false;
+                    readFields.add(extract->getField());
+                }
+                else if (auto copy = as<IRStore>(loadUser))
+                {
+                    auto target = as<IRVar>(copy->getPtr());
+                    if (!target || copy->getVal() != load || target->getDataType() != var->getDataType())
+                        return false;
+                    if (!collectReadFields(target, readFields, nullptr, visiting))
+                        return false;
+                }
+                else
+                    return false;
+            }
+        }
+        else if (auto store = as<IRStore>(user))
+        {
+            if (store->getPtr() != var)
+                return false;
+        }
+        else if (auto address = as<IRFieldAddress>(user))
+        {
+            if (address->getBase() != var)
+                return false;
+            for (auto addressUse = address->firstUse; addressUse; addressUse = addressUse->nextUse)
+            {
+                auto fieldStore = as<IRStore>(addressUse->getUser());
+                if (fieldStore && fieldStore->getPtr() == address)
+                {
+                    if (fieldStores)
+                        fieldStores->add(KeyValuePair<IRInst*, IRInst*>(address->getField(), fieldStore));
+                }
+                else
+                    readFields.add(address->getField()); // a load, or anything else that may read it
+            }
+        }
+        else
+            return false;
+    }
+    return true;
+}
+
+// Stores into a field of a local struct variable that nothing reads (collectReadFields). An `inout` parameter after
+// inlining is like this (`TerrainInstancing(input.positionOS, input.normalOS, input.uv0)`, then a whole `input` passed on
+// whose normal no one reads), or a struct filled for a callee that reads only some fields (URP MetaPass's UnityMetaInput
+// under EDITOR_VISUALIZATION): the store keeps the texture load it stores, which DXC removes.
+static bool removeDeadFieldStores(IRModule* module)
+{
+    bool changed = false;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        List<IRVar*> vars;
+        for (auto block : func->getBlocks())
+            for (auto child : block->getChildren())
+                if (auto var = as<IRVar>(child))
+                    if (as<IRStructType>(var->getDataType()->getValueType()))
+                        vars.add(var);
+        for (auto var : vars)
+        {
+            HashSet<IRInst*> readFields;
+            List<KeyValuePair<IRInst*, IRInst*>> fieldStores; // (field key, store)
+            HashSet<IRInst*> visiting;
+            if (!collectReadFields(var, readFields, &fieldStores, visiting))
+                continue;
+            for (auto& entry : fieldStores)
+            {
+                if (!readFields.contains(entry.key))
+                {
+                    entry.value->removeAndDeallocate();
+                    changed = true;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+// An array or vector indexed by a bool (`kFontData[8 - pixCoord.y][digit >= 5]`, core Debug.hlsl:102): HLSL converts the
+// index to an integer, and so does the front end, but the conversion does not survive to the IR, and SPIR-V and WGSL
+// reject a bool index (SPIRV-Tools' optimizer crashes on the OpAccessChain). Converts such indices to uint.
+static void castBoolIndicesToInt(IRModule* module)
+{
+    IRBuilder builder(module);
+    List<IRInst*> work;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRGlobalValueWithCode>(inst);
+        if (!func)
+            continue;
+        for (auto block : func->getBlocks())
+            for (auto child : block->getChildren())
+                if (as<IRGetElementPtr>(child) || as<IRGetElement>(child))
+                    work.add(child);
+    }
+    for (auto inst : work)
+    {
+        auto index = inst->getOperand(1);
+        if (!as<IRBoolType>(index->getDataType()))
+            continue;
+        builder.setInsertBefore(inst);
+        inst->setOperand(1, builder.emitCast(builder.getUIntType(), index));
+    }
+}
+
+static bool markConstantFunctionsForceInline(IRModule* module)
+{
+    bool marked = false;
+    auto recursive = findRecursiveFunctions(module);
+    IRBuilder builder(module);
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func || !func->getFirstBlock() || func->getFirstBlock() != func->getLastBlock())
+            continue;
+        if (func->findDecoration<IREntryPointDecoration>() ||
+            func->findDecoration<IRTargetIntrinsicDecoration>() ||
+            func->findDecoration<IRNoInlineDecoration>() ||
+            func->findDecoration<IRForceInlineDecoration>() || recursive.contains(func) ||
+            isIntrinsicAsmWrapper(func))
+            continue;
+        auto block = func->getFirstBlock();
+        auto ret = as<IRReturn>(block->getTerminator());
+        if (!ret || !as<IRConstant>(ret->getVal()))
+            continue;
+        bool onlyReturn = true;
+        for (auto child : block->getChildren())
+        {
+            if (child != ret && !as<IRParam>(child))
+            {
+                onlyReturn = false;
+                break;
+            }
+        }
+        if (!onlyReturn)
+            continue;
+        builder.addForceInlineDecoration(func);
+        marked = true;
+    }
+    return marked;
+}
+
 // For a function whose every use is a direct call: a parameter that receives the same constant at
 // every call site is replaced by that constant, and every parameter left unused is removed from
 // the function and its calls. Returns whether anything changed.
@@ -2723,8 +3043,34 @@ Result linkAndOptimizeIR(
     }
 
     // Optionally treat every ordinary function as [ForceInline] (DXC-style full inlining).
-    if (targetRequest->getOptionSet().getBoolOption(CompilerOptionName::InlineAllFunctions))
+    const bool inlineAll = targetRequest->getOptionSet().getBoolOption(CompilerOptionName::InlineAllFunctions);
+    if (inlineAll)
         SLANG_PASS(markAllFunctionsForceInline);
+
+    // Inline functions that only return a constant (link-time keyword switches), fold what they guard and
+    // propagate constant arguments, repeatedly: each step can make more code constant. This runs before
+    // entry-point parameters are collected (Metal), so the resources of dead code are not bound.
+    for (int round = 0; round < 4; round++)
+    {
+        // With every function already [ForceInline], none is newly marked: inline them in the first round, so that
+        // the folding below sees the link-time constants they return.
+        const bool marked = SLANG_PASS(markConstantFunctionsForceInline) || (inlineAll && round == 0);
+        if (marked)
+        {
+            SLANG_PASS(performForceInlining);
+            SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
+        }
+        const bool folded = SLANG_PASS(foldConstantLogicalOps);
+        // A call that passes a constant (`SampleNormal(uv, false)`) leaves the callee's branch on it live, with
+        // the resources behind it, unless the constant replaces the parameter.
+        const bool propagated = SLANG_PASS(propagateConstantArguments);
+        // Folding can remove the last read of a variable that is only written field by field.
+        const bool writeOnly = SLANG_PASS(removeWriteOnlyLocalVars) | SLANG_PASS(removeDeadFieldStores);
+        if (folded || propagated || writeOnly)
+            SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
+        if (!marked && !folded && !propagated && !writeOnly)
+            break;
+    }
 
     // Inline calls to any functions marked with [__unsafeInlineEarly] or [ForceInline].
     SLANG_PASS(performForceInlining);
@@ -2750,6 +3096,10 @@ Result linkAndOptimizeIR(
     else
     {
         SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
+        // Inlining (all functions, with -inline-all-functions) and the simplification after it can remove the last
+        // read of a variable that is only written field by field; removing it can free another.
+        for (int round = 0; round < 4 && (SLANG_PASS(removeWriteOnlyLocalVars) | SLANG_PASS(removeDeadFieldStores)); round++)
+            SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
     }
 
     // Must run after SSA construction (so the switch selector is a phi) and
@@ -3650,7 +4000,15 @@ Result linkAndOptimizeIR(
                 break;
             SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
         }
+        // The late inlining can leave variables that are only written, as above.
+        if (!fastIRSimplificationOptions.minimalOptimization)
+        {
+            for (int round = 0; round < 4 && (SLANG_PASS(removeWriteOnlyLocalVars) | SLANG_PASS(removeDeadFieldStores)); round++)
+                SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
+        }
     }
+
+    SLANG_PASS(castBoolIndicesToInt);
 
     if (emitSpirvDirectly)
     {
