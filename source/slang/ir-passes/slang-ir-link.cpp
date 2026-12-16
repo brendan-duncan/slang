@@ -31,7 +31,14 @@ struct IRSpecSymbol : RefObject
 {
     IRInst* irGlobalValue;
     RefPtr<IRSpecSymbol> nextWithSameName;
+
+    // Set on the first symbol of a list that a `LibrarySymbolTable` keeps for later links: the
+    // declaration `cloneGlobalValueWithLinkage` picks for the table's target, once known.
+    bool isLibrarySymbolList = false;
+    IRInst* bestForTarget = nullptr;
 };
+
+struct LibrarySymbolTable;
 
 struct IRSpecEnv
 {
@@ -90,6 +97,16 @@ struct IRSharedSpecContext
 
     // Diagnostic sink for reporting errors during linking.
     DiagnosticSink* sink = nullptr;
+
+    // Set for a final code-generation link: the symbols of the library modules, kept by the
+    // session for the links of other programs, and for each module that `findSymbols` searches,
+    // its index in that table's modules (-1 for a module of the program itself).
+    LibrarySymbolTable* librarySymbols = nullptr;
+    List<Index> librarySymbolModuleIndices;
+
+    // The capabilities of the target, set once per link for `isBetterForTarget`.
+    CapabilitySet targetCaps;
+    bool hasTargetCaps = false;
 };
 
 void insertGlobalValueSymbol(IRSharedSpecContext* sharedContext, IRInst* gv);
@@ -183,6 +200,12 @@ struct IRSpecContextBase
         RefPtr<IRSpecSymbol> symbol;
         if (shared->symbols.tryGetValue(hashedName, symbol))
             return symbol;
+        if (shared->librarySymbols)
+        {
+            symbol = findSymbolsUsingLibraryTable(hashedName);
+            shared->symbols[hashedName] = symbol;
+            return symbol;
+        }
         for (auto m : irModules)
         {
             for (auto inst : m->findSymbolByMangledName(hashedName))
@@ -193,6 +216,8 @@ struct IRSpecContextBase
         shared->symbols[hashedName] = nullptr;
         return nullptr;
     }
+
+    RefPtr<IRSpecSymbol> findSymbolsUsingLibraryTable(ImmutableHashedString const& hashedName);
 
     // The current specialization environment to use.
     IRSpecEnv* env = nullptr;
@@ -2020,9 +2045,16 @@ IRFunc* specializeIRForEntryPoint(
 // Get a string form of the target so that we can
 // use it to match against target-specialization modifiers
 //
-CapabilitySet getTargetCapabilities(IRSpecContext* context)
+CapabilitySet const& getTargetCapabilities(IRSpecContext* context)
 {
-    return context->getShared()->targetReq->getTargetCaps();
+    // `TargetRequest::getTargetCaps` returns a copy, under a lock; make it once per link.
+    auto shared = context->getShared();
+    if (!shared->hasTargetCaps)
+    {
+        shared->targetCaps = shared->targetReq->getTargetCaps();
+        shared->hasTargetCaps = true;
+    }
+    return shared->targetCaps;
 }
 
 /// Get the most appropriate ("best") capability requirements for `inVal` based on the
@@ -2106,7 +2138,7 @@ bool isBetterForTarget(IRSpecContext* context, IRInst* newVal, IRInst* oldVal)
     // push back on the automatic inference of extensions/versions in
     // the compiler as much as possible.
     //
-    CapabilitySet targetCaps = getTargetCapabilities(context);
+    CapabilitySet const& targetCaps = getTargetCapabilities(context);
     CapabilitySet newCaps = _getBestSpecializationCaps(newVal, targetCaps);
     CapabilitySet oldCaps = _getBestSpecializationCaps(oldVal, targetCaps);
 
@@ -2389,11 +2421,21 @@ IRInst* cloneGlobalValueWithLinkage(
     // definitions over declarations.
     //
     IRInst* bestVal = nullptr;
-    for (IRSpecSymbol* ss = sym; ss; ss = ss->nextWithSameName)
+    if (sym->isLibrarySymbolList && sym->bestForTarget)
     {
-        IRInst* newVal = ss->irGlobalValue;
-        if (isBetterForTarget(context, newVal, bestVal))
-            bestVal = newVal;
+        // The same list of declarations, for the same target, in an earlier link.
+        bestVal = sym->bestForTarget;
+    }
+    else
+    {
+        for (IRSpecSymbol* ss = sym; ss; ss = ss->nextWithSameName)
+        {
+            IRInst* newVal = ss->irGlobalValue;
+            if (isBetterForTarget(context, newVal, bestVal))
+                bestVal = newVal;
+        }
+        if (sym->isLibrarySymbolList)
+            sym->bestForTarget = bestVal;
     }
 
     if (!bestVal)
@@ -2491,6 +2533,204 @@ void insertGlobalValueSymbols(IRSharedSpecContext* sharedContext, IRModule* orig
     {
         insertGlobalValueSymbol(sharedContext, ii);
     }
+}
+
+// Library symbol tables
+// =====================
+//
+// For each mangled name it meets, a link builds the list of the declarations of that name in all
+// the modules it searches (`findSymbols`), and picks the best of them for the target
+// (`cloneGlobalValueWithLinkage`, `isBetterForTarget`). Most names are declared only in library
+// modules, which all the programs of a session that import them share, and which do not change
+// once built (the assumption `ModuleLinkingInfo` makes too). For such a name, the list and the
+// choice are the same in every link that searches the same library modules in the same order for
+// the same target, so a `LibrarySymbolTable`, kept by the session, makes them once. A name that
+// is also declared in one of the program's own modules (the module with the entry point declares
+// what it imports, a link module exports link-time definitions) gets a list made for the link,
+// which merges the program's declarations with the table's in the order of the modules.
+
+struct LibrarySymbolTable : RefObject
+{
+    // The library modules, in the order the links that use this table search them. Kept alive
+    // so that the instructions in `entries` stay valid.
+    List<RefPtr<IRModule>> modules;
+
+    // The target that `IRSpecSymbol::bestForTarget` is for.
+    TargetRequest* target = nullptr;
+    CapabilitySet targetCaps;
+
+    struct Entry
+    {
+        // The declarations of the name in `modules`, in module order, and each one's module.
+        List<IRInst*> declarations;
+        List<Index> moduleIndices;
+
+        // The list `findSymbols` makes from `declarations` alone (null if there are none).
+        RefPtr<IRSpecSymbol> symbols;
+    };
+    Dictionary<ImmutableHashedString, Entry> entries;
+
+    // Held for the whole of a link that uses the table.
+    std::mutex mutex;
+};
+
+// The list `insertGlobalValueSymbol` makes when given `declarations` in order: the first one,
+// then the others from the last to the second.
+static RefPtr<IRSpecSymbol> makeSymbolList(ArrayView<IRInst*> declarations)
+{
+    if (declarations.getCount() == 0)
+        return nullptr;
+    RefPtr<IRSpecSymbol> first = new IRSpecSymbol();
+    first->irGlobalValue = declarations[0];
+    for (Index i = 1; i < declarations.getCount(); ++i)
+    {
+        RefPtr<IRSpecSymbol> symbol = new IRSpecSymbol();
+        symbol->irGlobalValue = declarations[i];
+        symbol->nextWithSameName = first->nextWithSameName;
+        first->nextWithSameName = symbol;
+    }
+    return first;
+}
+
+static LibrarySymbolTable::Entry* findLibrarySymbolEntry(
+    LibrarySymbolTable* table,
+    ImmutableHashedString const& name)
+{
+    if (auto entry = table->entries.tryGetValue(name))
+        return entry;
+    LibrarySymbolTable::Entry entry;
+    for (Index i = 0; i < table->modules.getCount(); ++i)
+    {
+        for (auto inst : table->modules[i]->findSymbolByMangledName(name))
+        {
+            entry.declarations.add(inst);
+            entry.moduleIndices.add(i);
+        }
+    }
+    entry.symbols = makeSymbolList(entry.declarations.getArrayView());
+    if (entry.symbols)
+        entry.symbols->isLibrarySymbolList = true;
+    table->entries[name] = _Move(entry);
+    return table->entries.tryGetValue(name);
+}
+
+RefPtr<IRSpecSymbol> IRSpecContextBase::findSymbolsUsingLibraryTable(
+    ImmutableHashedString const& hashedName)
+{
+    auto table = shared->librarySymbols;
+    auto& moduleIndices = shared->librarySymbolModuleIndices;
+
+    bool declaredByProgram = false;
+    for (Index i = 0; i < irModules.getCount(); ++i)
+    {
+        if (moduleIndices[i] < 0 && irModules[i]->findSymbolByMangledName(hashedName).getCount())
+        {
+            declaredByProgram = true;
+            break;
+        }
+    }
+    auto entry = findLibrarySymbolEntry(table, hashedName);
+    if (!declaredByProgram)
+        return entry->symbols;
+
+    List<IRInst*> declarations;
+    Index next = 0;
+    for (Index i = 0; i < irModules.getCount(); ++i)
+    {
+        if (moduleIndices[i] < 0)
+        {
+            for (auto inst : irModules[i]->findSymbolByMangledName(hashedName))
+                declarations.add(inst);
+            continue;
+        }
+        while (next < entry->declarations.getCount() &&
+               entry->moduleIndices[next] == moduleIndices[i])
+            declarations.add(entry->declarations[next++]);
+    }
+    return makeSymbolList(declarations.getArrayView());
+}
+
+static const Index kMaxLibrarySymbolTables = 8;
+
+// Find (or make) the session's table for the library modules among `irModules` and the target of
+// this link, and set up `sharedContext` to use it.
+static LibrarySymbolTable* useLibrarySymbolTable(
+    Linkage* linkage,
+    IRSharedSpecContext* sharedContext,
+    ComponentType* program,
+    List<IRModule*> const& builtinModules,
+    List<IRModule*> const& irModules)
+{
+    // Library modules: the builtin modules, and the modules the program's modules import. The
+    // program's own modules (the one with the entry point, link modules, the layout module) differ
+    // from program to program.
+    HashSet<IRModule*> libraryModuleSet;
+    for (auto builtinModule : builtinModules)
+        libraryModuleSet.add(builtinModule);
+    program->enumerateModules(
+        [&](Module* module)
+        {
+            for (auto dependency : module->getModuleDependencyList())
+            {
+                if (dependency != module && dependency->getIRModule())
+                    libraryModuleSet.add(dependency->getIRModule());
+            }
+        });
+
+    List<IRModule*> libraryModules;
+    auto& moduleIndices = sharedContext->librarySymbolModuleIndices;
+    moduleIndices.clear();
+    for (auto irModule : irModules)
+    {
+        if (libraryModuleSet.contains(irModule))
+        {
+            moduleIndices.add(libraryModules.getCount());
+            libraryModules.add(irModule);
+        }
+        else
+        {
+            moduleIndices.add(-1);
+        }
+    }
+
+    auto targetReq = sharedContext->targetReq;
+    sharedContext->targetCaps = targetReq->getTargetCaps();
+    sharedContext->hasTargetCaps = true;
+
+    auto& tables = linkage->m_librarySymbolTables;
+    for (Index t = 0; t < tables.getCount(); ++t)
+    {
+        auto table = static_cast<LibrarySymbolTable*>(tables[t].get());
+        if (table->target != targetReq || table->modules.getCount() != libraryModules.getCount() ||
+            !(table->targetCaps == sharedContext->targetCaps))
+            continue;
+        bool sameModules = true;
+        for (Index i = 0; i < libraryModules.getCount(); ++i)
+        {
+            if (table->modules[i].get() != libraryModules[i])
+            {
+                sameModules = false;
+                break;
+            }
+        }
+        if (!sameModules)
+            continue;
+        // Most recently used last.
+        RefPtr<RefObject> kept = tables[t];
+        tables.removeAt(t);
+        tables.add(kept);
+        return table;
+    }
+
+    if (tables.getCount() >= kMaxLibrarySymbolTables)
+        tables.removeAt(0);
+    RefPtr<LibrarySymbolTable> table = new LibrarySymbolTable();
+    for (auto libraryModule : libraryModules)
+        table->modules.add(libraryModule);
+    table->target = targetReq;
+    table->targetCaps = sharedContext->targetCaps;
+    tables.add(table);
+    return table;
 }
 
 void initializeSharedSpecContext(
@@ -3015,6 +3255,20 @@ LinkedIR linkIR(CodeGenContext* codeGenContext)
     for (auto irModule : irModules)
         irModule->_ensureLinkingInfo();
 
+    // Share the symbols of the library modules with the other links of this session.
+    // Prototype switch: SLANG_LIBRARY_SYMBOL_TABLE=0 turns it off.
+    std::unique_lock<std::mutex> librarySymbolTableLock;
+    {
+        const char* mode = getenv("SLANG_LIBRARY_SYMBOL_TABLE");
+        if (targetReq && !(mode && strcmp(mode, "0") == 0))
+        {
+            auto table =
+                useLibrarySymbolTable(linkage, sharedContext, program, builtinModules, irModules);
+            librarySymbolTableLock = std::unique_lock<std::mutex>(table->mutex);
+            sharedContext->librarySymbols = table;
+        }
+    }
+
     // This is the final per-target code-generation link, so auto-diff artifacts
     // the program never uses may be pruned (see
     // `IRSharedSpecContext::canPruneAutodiffLinkArtifacts`).
@@ -3252,6 +3506,14 @@ LinkedIR linkIR(CodeGenContext* codeGenContext)
     // initialization for globals that are referenced (instead of
     // having to add the overhead of lazy initialization a la
     // function-`static` variables).
+
+    // The symbol lists of the library table are shared with other links: drop this link's
+    // references to them while the table is still locked.
+    if (sharedContext->librarySymbols)
+    {
+        sharedContext->symbols.clear();
+        sharedContext->librarySymbols = nullptr;
+    }
 
     // Now that we've cloned the entry point and everything
     // it refers to, we can package up the data we return

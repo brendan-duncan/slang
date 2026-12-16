@@ -241,6 +241,12 @@ public:
     void destroyTypeCheckingCache();
 
     RefPtr<RefObject> m_typeCheckingCache = nullptr;
+
+    // The parts of the IR linker's symbol table that come from library modules, shared by the
+    // code-generation links of programs that import the same modules for the same target (see
+    // `LibrarySymbolTable` in slang-ir-link.cpp).
+    List<RefPtr<RefObject>> m_librarySymbolTables;
+
     // Front-end component-type operations still share linkage-owned mutable state and can
     // re-enter one another, so they remain serialized even when backend emission is parallelized.
     std::recursive_mutex m_componentTypeOperationMutex;
