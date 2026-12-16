@@ -1587,8 +1587,9 @@ ScalarizedVal createSimpleGLSLGlobalVarying(
         if (systemSemantic && systemValueInfo && isSPIRV(codeGenContext->getTargetFormat()) &&
             targetBuiltinRequiresLegalization(systemValueInfo->targetVarName) &&
             ((stage == Stage::Fragment) ||
-             (stage == Stage::Vertex &&
-              userDeclaredParamVarLayout->usesResourceKind(LayoutResourceKind::VaryingOutput))))
+             // Only the output side of a vertex stage `inout` is an interpolant; its input side
+             // stays a builtin.
+             (stage == Stage::Vertex && kind == LayoutResourceKind::VaryingOutput)))
         {
             ShortList<IRInst*> newOperands;
             auto opCount = userDeclaredParamVarLayout->getOperandCount();
@@ -1610,6 +1611,9 @@ ScalarizedVal createSimpleGLSLGlobalVarying(
             newVarLayout->sourceLoc = userDeclaredParamVarLayout->sourceLoc;
 
             userDeclaredParamVarLayout->replaceUsesWith(newVarLayout);
+            // The legalized global must be laid out from the layout without the system value,
+            // or the SPIR-V emitter would still see `SV_InstanceID` on it.
+            userDeclaredParamVarLayout = as<IRVarLayout>(newVarLayout);
             systemValueInfo->targetVarName = IRTargetBuiltinVarName::Unknown;
         }
     }
