@@ -1571,6 +1571,7 @@ ScalarizedVal createSimpleGLSLGlobalVarying(
         &systemValueInfoStorage,
         outerParamInfo);
 
+    bool isInterstageSystemValue = false;
     {
         //
         // TODO(tfoley): The logic under these curly braces looks like a complete
@@ -1614,7 +1615,10 @@ ScalarizedVal createSimpleGLSLGlobalVarying(
             // The legalized global must be laid out from the layout without the system value,
             // or the SPIR-V emitter would still see `SV_InstanceID` on it.
             userDeclaredParamVarLayout = as<IRVarLayout>(newVarLayout);
-            systemValueInfo->targetVarName = IRTargetBuiltinVarName::Unknown;
+            // From here on this is an ordinary varying: it keeps its declared type, rather than
+            // the `int` that `gl_InstanceIndex` requires, and is not imported as a builtin.
+            systemValueInfo = nullptr;
+            isInterstageSystemValue = true;
         }
     }
 
@@ -2037,6 +2041,15 @@ ScalarizedVal createSimpleGLSLGlobalVarying(
             declarator,
             outerParamInfo,
             systemValueInfo);
+
+        // The vertex stage's output must be flat, as the fragment stage's input is.
+        if (isInterstageSystemValue &&
+            !legalizedParamPtr->findDecoration<IRInterpolationModeDecoration>())
+        {
+            builder->addInterpolationModeDecoration(
+                legalizedParamPtr,
+                IRInterpolationMode::NoInterpolation);
+        }
     }
 
     // At this point we've created the `legalizedParamVal` that will

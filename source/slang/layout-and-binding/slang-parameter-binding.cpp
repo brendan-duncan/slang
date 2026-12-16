@@ -2101,6 +2101,11 @@ static RefPtr<TypeLayout> processSimpleEntryPointParameter(
         }
         else if (
             ((isSPIRV(context->getTargetRequest()->getTarget()) && sn == "sv_instanceid") ||
+             // An `inout` SV_InstanceID would have to be a builtin input and an interpolant
+             // output at once, which Metal cannot express, so it stays a system value.
+             (isMetalTarget(context->getTargetRequest()) && sn == "sv_instanceid" &&
+              state.directionMask !=
+                  (kEntryPointParameterDirection_Input | kEntryPointParameterDirection_Output)) ||
              (isWGPUTarget(context->getTargetRequest()) &&
               (sn == "sv_instanceid" || sn == "sv_vertexid"))) &&
             ((state.directionMask & kEntryPointParameterDirection_Input &&
@@ -2109,7 +2114,7 @@ static RefPtr<TypeLayout> processSimpleEntryPointParameter(
               state.stage == Stage::Vertex)))
         {
             // This fragment-shader-input/vertex-shader-output is effectively not a system semantic
-            // for SPIR-V and WGSL: it is an ordinary interpolant (D3D semantics),
+            // for SPIR-V, Metal and WGSL: it is an ordinary interpolant (D3D semantics),
             typeLayout = getSimpleVaryingParameterTypeLayout(
                 context->layoutContext,
                 type,

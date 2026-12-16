@@ -3015,6 +3015,27 @@ protected:
         return {{var, varType, semanticName, sysAttrIndex}};
     }
 
+    // A fragment-stage SV_InstanceID (and SV_VertexID when `includeVertexID`) is an interpolant
+    // written by the vertex stage, not a system value, so it gets no work item. See
+    // `demoteInterstageSystemValueSemantic`.
+    void removeInterstageFragmentWorkItems(
+        const EntryPointInfo& entryPoint,
+        bool includeVertexID,
+        List<SystemValLegalizationWorkItem>& workItems) const
+    {
+        if (entryPoint.entryPointDecor->getProfile().getStage() != Stage::Fragment)
+            return;
+        List<SystemValLegalizationWorkItem> kept;
+        for (auto& item : workItems)
+        {
+            auto name = item.attrName.getUnownedSlice();
+            if (!name.caseInsensitiveEquals(toSlice("sv_instanceid")) &&
+                !(includeVertexID && name.caseInsensitiveEquals(toSlice("sv_vertexid"))))
+                kept.add(item);
+        }
+        workItems = _Move(kept);
+    }
+
     void legalizeSystemValue(EntryPointInfo entryPoint, SystemValLegalizationWorkItem& workItem)
     {
         IRBuilder builder(entryPoint.entryPointFunc);
@@ -3022,6 +3043,20 @@ protected:
         auto var = workItem.var;
         auto varType = workItem.varType;
         auto semanticName = workItem.attrName;
+
+        // An absent `Conditional` system value has an empty type. It has nothing to bind, so it
+        // is dropped from the entry point's interface.
+        if (isEmptyType(varType))
+        {
+            if (as<IRParam>(var))
+            {
+                builder.setInsertBefore(
+                    entryPoint.entryPointFunc->getFirstBlock()->getFirstOrdinaryInst());
+                var->replaceUsesWith(builder.emitDefaultConstruct(varType));
+                var->removeAndDeallocate();
+            }
+            return;
+        }
 
         auto indexAsString = String(workItem.attrIndex);
         SystemValueInfo info = getSystemValueInfo(semanticName, &indexAsString, var);
@@ -4807,6 +4842,7 @@ protected:
                 systemValWorkItems.add(std::move(maybeWorkItem.value()));
         }
 
+        removeInterstageFragmentWorkItems(entryPoint, false, systemValWorkItems);
         return systemValWorkItems;
     }
 
@@ -5632,18 +5668,7 @@ protected:
         // stage (it was given a varying location during parameter binding), not a builtin. See
         // `demoteInterstageSystemValueSemantic` for how the three places that apply this rule fit
         // together.
-        if (entryPoint.entryPointDecor->getProfile().getStage() == Stage::Fragment)
-        {
-            List<SystemValLegalizationWorkItem> kept;
-            for (auto& item : systemValWorkItems)
-            {
-                auto name = item.attrName.getUnownedSlice();
-                if (!name.caseInsensitiveEquals(toSlice("sv_instanceid")) &&
-                    !name.caseInsensitiveEquals(toSlice("sv_vertexid")))
-                    kept.add(item);
-            }
-            systemValWorkItems = _Move(kept);
-        }
+        removeInterstageFragmentWorkItems(entryPoint, true, systemValWorkItems);
 
         return systemValWorkItems;
     }
@@ -5732,11 +5757,17 @@ void legalizeShaderOutputParamsForMetal(
 }
 
 
+static void demoteInterstageSystemValueSemanticsInEntryPoints(
+    IRModule* module,
+    List<EntryPointInfo>& entryPoints,
+    bool forMetal);
+
 void legalizeEntryPointVaryingParamsForMetal(
     IRModule* module,
     DiagnosticSink* sink,
     List<EntryPointInfo>& entryPoints)
 {
+    demoteInterstageSystemValueSemanticsInEntryPoints(module, entryPoints, true);
     for (auto& e : entryPoints)
     {
         // Both vertex and fragment stages produce varying outputs that Metal models as
@@ -5772,7 +5803,13 @@ void legalizeEntryPointVaryingParamsForMetal(
 // vertex output and fragment input still match each other by semantic); and the fragment-stage
 // filter in `collectSystemValFromEntryPoint` drops the leftover fragment-input work items. A mismatch
 // yields a duplicate or missing @location.
-static void demoteInterstageSystemValueSemantic(IRBuilder& builder, IRInst* inst)
+//
+// `forMetal` limits the rule to what Metal's parameter binding applies it to: SV_InstanceID, and
+// neither on an `inout` parameter nor on a type shared with a by-value vertex input.
+static void demoteInterstageSystemValueSemantic(
+    IRBuilder& builder,
+    IRInst* inst,
+    bool forMetal)
 {
     // An inst can carry the same semantic decoration more than once; replace all of them.
     List<IRSemanticDecoration*> toRemove;
@@ -5785,7 +5822,7 @@ static void demoteInterstageSystemValueSemantic(IRBuilder& builder, IRInst* inst
         auto name = semantic->getSemanticName();
         if (name.caseInsensitiveEquals(toSlice("sv_instanceid")))
             demoted = "SLANG_INTERSTAGE_INSTANCEID";
-        else if (name.caseInsensitiveEquals(toSlice("sv_vertexid")))
+        else if (!forMetal && name.caseInsensitiveEquals(toSlice("sv_vertexid")))
             demoted = "SLANG_INTERSTAGE_VERTEXID";
         else
             continue;
@@ -5798,15 +5835,77 @@ static void demoteInterstageSystemValueSemantic(IRBuilder& builder, IRInst* inst
     builder.addSemanticDecoration(inst, UnownedStringSlice(demoted), 0);
 }
 
-static void demoteInterstageSystemValueSemantics(IRBuilder& builder, IRType* type, HashSet<IRType*>& visited)
+static void demoteInterstageSystemValueSemantics(
+    IRBuilder& builder,
+    IRType* type,
+    HashSet<IRType*>& visited,
+    bool forMetal)
 {
     auto structType = as<IRStructType>(type);
     if (!structType || !visited.add(structType))
         return;
     for (auto field : structType->getFields())
     {
-        demoteInterstageSystemValueSemantic(builder, field->getKey());
-        demoteInterstageSystemValueSemantics(builder, field->getFieldType(), visited);
+        demoteInterstageSystemValueSemantic(builder, field->getKey(), forMetal);
+        demoteInterstageSystemValueSemantics(builder, field->getFieldType(), visited, forMetal);
+    }
+}
+
+static void demoteInterstageSystemValueSemanticsInEntryPoints(
+    IRModule* module,
+    List<EntryPointInfo>& entryPoints,
+    bool forMetal)
+{
+    IRBuilder builder(module);
+    HashSet<IRType*> visited;
+    for (auto& e : entryPoints)
+    {
+        const auto stage = e.entryPointDecor->getProfile().getStage();
+        if (stage == Stage::Vertex)
+        {
+            // An output type that is also a by-value parameter type shares its fields with the
+            // input, where Metal needs the system value.
+            auto isSharedWithInput = [&](IRType* outputType)
+            {
+                return forMetal &&
+                       anyOf(
+                           e.entryPointFunc->getParams(),
+                           [&](auto param)
+                           {
+                               auto type = param->getFullType();
+                               if (as<IROutParamTypeBase>(type))
+                                   return false;
+                               if (auto ptr = as<IRPtrTypeBase>(type))
+                                   type = ptr->getValueType();
+                               return type == outputType;
+                           });
+            };
+            auto resultType = e.entryPointFunc->getResultType();
+            if (!isSharedWithInput(resultType))
+                demoteInterstageSystemValueSemantics(builder, resultType, visited, forMetal);
+            for (auto param : e.entryPointFunc->getParams())
+            {
+                auto outType = as<IROutParamTypeBase>(param->getFullType());
+                if (outType && !(forMetal && as<IRBorrowInOutParamType>(outType)) &&
+                    !isSharedWithInput(outType->getValueType()))
+                    demoteInterstageSystemValueSemantics(
+                        builder,
+                        outType->getValueType(),
+                        visited,
+                        forMetal);
+            }
+        }
+        else if (stage == Stage::Fragment)
+        {
+            for (auto param : e.entryPointFunc->getParams())
+            {
+                demoteInterstageSystemValueSemantic(builder, param, forMetal);
+                auto type = param->getFullType();
+                if (auto ptr = as<IRPtrTypeBase>(type))
+                    type = ptr->getValueType();
+                demoteInterstageSystemValueSemantics(builder, type, visited, forMetal);
+            }
+        }
     }
 }
 
@@ -5815,34 +5914,7 @@ void legalizeEntryPointVaryingParamsForWGSL(
     DiagnosticSink* sink,
     List<EntryPointInfo>& entryPoints)
 {
-    {
-        IRBuilder builder(module);
-        HashSet<IRType*> visited;
-        for (auto& e : entryPoints)
-        {
-            const auto stage = e.entryPointDecor->getProfile().getStage();
-            if (stage == Stage::Vertex)
-            {
-                demoteInterstageSystemValueSemantics(builder, e.entryPointFunc->getResultType(), visited);
-                for (auto param : e.entryPointFunc->getParams())
-                {
-                    if (auto outType = as<IROutParamTypeBase>(param->getFullType()))
-                        demoteInterstageSystemValueSemantics(builder, outType->getValueType(), visited);
-                }
-            }
-            else if (stage == Stage::Fragment)
-            {
-                for (auto param : e.entryPointFunc->getParams())
-                {
-                    demoteInterstageSystemValueSemantic(builder, param);
-                    auto type = param->getFullType();
-                    if (auto ptr = as<IRPtrTypeBase>(type))
-                        type = ptr->getValueType();
-                    demoteInterstageSystemValueSemantics(builder, type, visited);
-                }
-            }
-        }
-    }
+    demoteInterstageSystemValueSemanticsInEntryPoints(module, entryPoints, false);
 
     // WGSL fragment outputs are @location fields of the return value, and the WGSL legalization
     // only maps `SV_TargetN` on struct fields. Fold fragment `out` parameters (HLSL's
