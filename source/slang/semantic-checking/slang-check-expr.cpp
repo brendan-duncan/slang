@@ -4021,6 +4021,11 @@ static bool _canLValueCoerceScalarType(Type* a, Type* b)
         {
             return true;
         }
+        // HLSL (DXC) also passes a floating-point argument of another precision to an `out`/`inout` parameter
+        // (`float3` to `inout half3`, URP's GlobalIllumination.hlsl): lowerLValueCast converts it through a temporary,
+        // in and back, so the sizes need not match.
+        if (infoA.flags & infoB.flags & BaseTypeInfo::Flag::FloatingPoint)
+            return true;
     }
     return false;
 }
