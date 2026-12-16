@@ -680,6 +680,12 @@ struct MacroInvocation : InputStream
 {
     typedef InputStream Super;
 
+    ~MacroInvocation()
+    {
+        for (auto tokens : m_pasteOperandTokens)
+            delete[] tokens;
+    }
+
     /// Create a new expansion of `macro`
     MacroInvocation(
         Preprocessor* preprocessor,
@@ -746,6 +752,9 @@ private:
 
     /// Tokens that make up the macro arguments, in case of function-like macro expansion
     List<Token> m_argTokens;
+
+    /// Expanded `##` operands (Unity preprocessor mode), each a token and its end marker; freed with the invocation.
+    List<Token*> m_pasteOperandTokens;
 
     /// Arguments to the macro, in the case of a function-like macro expansion
     List<Arg> m_args;
@@ -910,6 +919,9 @@ private:
 
     /// Parse all arguments to a macro invocation
     void _parseMacroArgs(MacroDefinition* macro, MacroInvocation* macroInvocation);
+
+    /// Unity preprocessor mode: split the arguments again with their object-like macros expanded.
+    bool _resplitArgsExpandingObjectLikeMacros(MacroInvocation* invocation, Index wanted, bool variadic, MacroInvocation* busyMacros);
 
     /// Push the given macro invocation into the stack of input streams
     void _pushMacroInvocation(MacroInvocation* macroInvocation);
@@ -1298,6 +1310,13 @@ struct Preprocessor
     /// Source manager to use when loading source files
     SourceManager* sourceManager = nullptr;
 
+    /// Expand a macro argument that is an operand of `##` before pasting, as FXC and Unity's shader
+    /// preprocessor do (`#define N(x) _G##x` with `#define I 0` makes `N(I)` `_G0`, not `_GI`). Set by the
+    /// environment variable SLANG_EXPAND_PASTE_OPERANDS=1, for a translation unit whose root file is not a `.slang`
+    /// module: the shader harness compiles a pass's text with it, because Unity preprocesses that text itself
+    /// before DXC or Slang compiles it.
+    bool expandPasteOperands = false;
+
     /// Stores the initiating macro source location.
     SourceLoc initiatingMacroSourceLoc;
 
@@ -1489,6 +1508,106 @@ void ExpansionInputStream::_pushMacroInvocation(MacroInvocation* expansion)
 ///
 /// Does not consume any closing `)` or `,` for the argument.
 ///
+// Unity's shader preprocessor expands a line breadth-first, pass after pass (MacroExpansion.cpp, DoExpansion), so an
+// object-like macro inside a function-like macro's arguments is replaced before that macro's arguments are split:
+// `SAMPLE_TEXTURE2D_LIGHTMAP(tex, smp, uv LIGHTMAP_SLICE_ARG_USE)`, with `LIGHTMAP_SLICE_ARG_USE` defined as `, slice`, gets
+// four arguments (core EntityLighting.hlsl:256). In that mode (expandPasteOperands: the pass text of a Unity shader), when
+// the argument count does not match, the arguments are split again with their object-like macros expanded. Code that
+// is valid C never reaches this.
+bool ExpansionInputStream::_resplitArgsExpandingObjectLikeMacros(
+    MacroInvocation* invocation,
+    Index wanted,
+    bool variadic,
+    MacroInvocation* busyMacros)
+{
+    Preprocessor* preprocessor = m_preprocessor;
+    auto& argTokens = invocation->m_argTokens;
+    if (invocation->m_args.getCount() == 0 || argTokens.getCount() == 0)
+        return false;
+    List<Token> flat;
+    for (Index a = 0; a < invocation->m_args.getCount(); a++)
+    {
+        auto arg = invocation->m_args[a];
+        for (Index i = arg.beginTokenIndex; i < arg.endTokenIndex; i++)
+            flat.add(argTokens[i]);
+        if (a + 1 < invocation->m_args.getCount())
+            flat.add(argTokens[arg.endTokenIndex]); // the `,` between arguments
+    }
+    Token closing = argTokens.getLast();
+    bool changed = false;
+    // As C does, a macro's name is not expanded again inside its own expansion: each name expands once here
+    // (UnityDOTSInstancing.hlsl's property macros, such as unity_LightmapIndex, expand to an access of themselves).
+    HashSet<Name*> expandedNames;
+    for (int round = 0; round < 8; round++)
+    {
+        List<Token> next;
+        bool any = false;
+        for (auto& token : flat)
+        {
+            if (token.getTypeTag() == TokenType::Identifier)
+            {
+                auto macro = LookupMacro(&preprocessor->globalEnv, token.getName());
+                // A macro being expanded where the invocation was read stays as written (a self-referencing DOTS
+                // property macro: UnityDOTSInstancing.hlsl).
+                bool selfReferencing = false;
+                if (macro)
+                    for (auto& bodyToken : macro->tokens.m_tokens)
+                        if (bodyToken.getTypeTag() == TokenType::Identifier && bodyToken.getName() == token.getName())
+                            selfReferencing = true;
+                // A self-referencing macro is left to the ordinary expansion, which keeps its inner name unexpanded;
+                // expanded here, that name would lose it (this split only needs the commas other macros bring).
+                if (macro && macro->flavor == MacroDefinition::Flavor::ObjectLike && !selfReferencing &&
+                    !MacroInvocation::isBusy(macro, busyMacros) && !expandedNames.contains(token.getName()))
+                {
+                    expandedNames.add(token.getName());
+                    for (auto& bodyToken : macro->tokens.m_tokens)
+                        if (bodyToken.getTypeTag() != TokenType::EndOfFile)
+                            next.add(bodyToken);
+                    any = true;
+                    continue;
+                }
+            }
+            next.add(token);
+        }
+        flat = _Move(next);
+        if (!any)
+            break;
+        changed = true;
+    }
+    if (!changed)
+        return false;
+    List<Token> newTokens;
+    List<MacroInvocation::Arg> newArgs;
+    MacroInvocation::Arg current;
+    current.beginTokenIndex = 0;
+    int depth = 0;
+    for (auto& token : flat)
+    {
+        if (token.getTypeTag() == TokenType::LParent)
+            depth++;
+        else if (token.getTypeTag() == TokenType::RParent)
+            depth--;
+        if (token.getTypeTag() == TokenType::Comma && depth == 0)
+        {
+            current.endTokenIndex = newTokens.getCount();
+            newArgs.add(current);
+            newTokens.add(token);
+            current.beginTokenIndex = newTokens.getCount();
+            continue;
+        }
+        newTokens.add(token);
+    }
+    current.endTokenIndex = newTokens.getCount();
+    newArgs.add(current);
+    newTokens.add(closing);
+    const Index count = newArgs.getCount();
+    if (variadic ? count < wanted : count != wanted)
+        return false;
+    invocation->m_argTokens = _Move(newTokens);
+    invocation->m_args = _Move(newArgs);
+    return true;
+}
+
 MacroInvocation::Arg ExpansionInputStream::_parseMacroArg(MacroInvocation* macroInvocation)
 {
     // Create the argument, represented as a special flavor of macro
@@ -1845,7 +1964,9 @@ void ExpansionInputStream::_maybeBeginMacroInvocation()
                     // count exactly matches the required parameter count, or we
                     // diagnose an error.
                     //
-                    if (argCount != paramCount)
+                    if (argCount != paramCount &&
+                        !(preprocessor->expandPasteOperands &&
+                          _resplitArgsExpandingObjectLikeMacros(invocation, paramCount, false, busyMacros)))
                     {
                         GetSink(preprocessor)
                             ->diagnose(Diagnostics::WrongNumberOfArgumentsToMacro{
@@ -1867,7 +1988,9 @@ void ExpansionInputStream::_maybeBeginMacroInvocation()
                     // number of arguments.
                     //
                     Index requiredArgCount = paramCount - 1;
-                    if (argCount < requiredArgCount)
+                    if (argCount < requiredArgCount &&
+                        !(preprocessor->expandPasteOperands &&
+                          _resplitArgsExpandingObjectLikeMacros(invocation, requiredArgCount, true, busyMacros)))
                     {
                         GetSink(preprocessor)
                             ->diagnose(Diagnostics::WrongNumberOfArgumentsToMacro{
@@ -2474,6 +2597,34 @@ void MacroInvocation::_initCurrentOpStream()
             // that makes up the macro arguments.
             //
             auto tokenReader = _getArgTokens(paramIndex);
+
+            // Unity's shader preprocessor expands an operand of `##` before pasting it (see expandPasteOperands), but
+            // not a macro that refers to itself (PreprocessorTests.cpp, DoesNotExpandSelfReferencingMacros_InArguments):
+            // UnityDOTSInstancing.hlsl pastes `name##_DOTSInstancingOverrideMode` with `name` a DOTS property macro
+            // that expands to an access of itself. The pastes it relies on (GBuffer indices, framebuffer input
+            // indices) expand to one token, so in that mode an operand whose expansion is one token is replaced by
+            // it; any other operand is pasted as written, as C does.
+            if (m_preprocessor->expandPasteOperands)
+            {
+                PretokenizedInputStream* argStream = new PretokenizedInputStream(m_preprocessor, tokenReader);
+                argStream->setFirstBusyMacroInvocation(m_nextBusyMacroInvocation);
+                ExpansionInputStream* expansion = new ExpansionInputStream(m_preprocessor, argStream);
+                expansion->setInitiatingMacroSourceLoc(m_initiatingMacroInvocationLoc);
+                Token first = expansion->readToken();
+                Token second = expansion->readToken();
+                delete expansion;
+                if (first.getTypeTag() != TokenType::EndOfFile && second.getTypeTag() == TokenType::EndOfFile)
+                {
+                    Token* storage = new Token[2];
+                    storage[0] = first;
+                    storage[1] = second;
+                    m_pasteOperandTokens.add(storage);
+                    m_currentOpStreams.push(
+                        new PretokenizedInputStream(m_preprocessor, TokenReader(storage, storage + 1)));
+                    break;
+                }
+                tokenReader = _getArgTokens(paramIndex);
+            }
 
             // Because expansion doesn't apply to this parameter reference, we can simply
             // play back those tokens exactly as they appeared in the argument list.
@@ -5131,6 +5282,11 @@ TokenList preprocessSource(
     preprocessor.endOfFileToken.setTypeTag(TokenType::EndOfFile);
     preprocessor.endOfFileToken.setFlags(TokenFlag::AtStartOfLine);
     preprocessor.contentAssistInfo = desc.contentAssistInfo;
+    // Unity preprocesses the pass text, with what it includes, before Slang compiles it; the modules it imports
+    // are preprocessed by Slang alone. So only a translation unit whose root file is not a module (`.slang`).
+    if (const char* expand = getenv("SLANG_EXPAND_PASTE_OPERANDS"))
+        preprocessor.expandPasteOperands =
+            expand[0] == '1' && !file->getPathInfo().foundPath.endsWith(".slang");
 
     preprocessor.warningStateTracker =
         dynamicCast<preprocessor::WarningStateTracker>(desc.sink->getSourceWarningStateTracker());
