@@ -1000,6 +1000,138 @@ static bool propagateConstantArguments(IRModule* module)
     return changed;
 }
 
+// The literal values of `inst` when it is a scalar literal or a vector built from literals: one
+// value for a scalar or a splat, one per element otherwise. False for anything else.
+static bool getConstantElements(IRInst* inst, List<double>& outValues)
+{
+    if (auto floatLit = as<IRFloatLit>(inst))
+    {
+        outValues.add(double(floatLit->getValue()));
+        return true;
+    }
+    if (auto intLit = as<IRIntLit>(inst))
+    {
+        outValues.add(double(intLit->getValue()));
+        return true;
+    }
+    if (inst->getOp() != kIROp_MakeVector && inst->getOp() != kIROp_MakeVectorFromScalar)
+        return false;
+    for (UInt i = 0; i < inst->getOperandCount(); i++)
+    {
+        if (!getConstantElements(inst->getOperand(i), outValues))
+            return false;
+    }
+    return true;
+}
+
+// Whether `test` holds for some element pair of `a` and `b`, a single value standing for a splat.
+template<typename Test>
+static bool anyElementPair(const List<double>& a, const List<double>& b, Test test)
+{
+    Index count = Math::Max(a.getCount(), b.getCount());
+    for (Index i = 0; i < count; i++)
+    {
+        if (test(a[a.getCount() == 1 ? 0 : i], b[b.getCount() == 1 ? 0 : i]))
+            return true;
+    }
+    return false;
+}
+
+// The WGSL builtin a call to an `__intrinsic_asm` wrapper emits, such as "clamp".
+static UnownedStringSlice getIntrinsicAsmName(IRFunc* func)
+{
+    for (auto block : func->getBlocks())
+    {
+        if (auto genericAsm = as<IRGenericAsm>(block->getTerminator()))
+        {
+            auto text = genericAsm->getAsm();
+            auto paren = text.indexOf('(');
+            return (paren < 0 ? text : text.head(paren)).trim();
+        }
+    }
+    return UnownedStringSlice();
+}
+
+// The argument of a WGSL builtin call that makes WGSL reject the shader when it is created, or -1.
+// WGSL checks a builtin's domain whenever the arguments the rule reads are const-expressions (low
+// and high of clamp and smoothstep, the operand of acos), while HLSL evaluates the call at runtime.
+static Index findConstantDomainError(UnownedStringSlice builtin, IRCall* call)
+{
+    List<double> a, b;
+    if (call->getArgCount() == 3 && builtin == "clamp")
+    {
+        if (getConstantElements(call->getArg(1), a) && getConstantElements(call->getArg(2), b) &&
+            anyElementPair(a, b, [](double low, double high) { return low > high; }))
+            return 1;
+        return -1;
+    }
+    if (call->getArgCount() == 3 && builtin == "smoothstep")
+    {
+        if (getConstantElements(call->getArg(0), a) && getConstantElements(call->getArg(1), b) &&
+            anyElementPair(a, b, [](double low, double high) { return low >= high; }))
+            return 0;
+        return -1;
+    }
+    if (call->getArgCount() == 2 && builtin == "pow")
+    {
+        if (getConstantElements(call->getArg(0), a) && getConstantElements(call->getArg(1), b) &&
+            anyElementPair(a, b, [](double x, double y) { return x < 0 || (x == 0 && y <= 0); }))
+            return 0;
+        return -1;
+    }
+    if (call->getArgCount() != 1 || !getConstantElements(call->getArg(0), a))
+        return -1;
+    for (auto x : a)
+    {
+        if (((builtin == "acos" || builtin == "asin") && Math::Abs(x) > 1) ||
+            (builtin == "acosh" && x < 1) || (builtin == "atanh" && Math::Abs(x) >= 1) ||
+            ((builtin == "log" || builtin == "log2" || builtin == "inverseSqrt") && x <= 0) ||
+            (builtin == "sqrt" && x < 0))
+            return 0;
+    }
+    return -1;
+}
+
+// WGSL rejects a shader when a builtin's constant arguments fall outside its domain (clamp with low
+// above high, acos(2), smoothstep with equal edges), where HLSL evaluates the call at runtime.
+// Inlining and constant-argument propagation can produce such calls from code that passed the
+// values at runtime, so the offending argument goes through a function-scope variable, which keeps
+// the call a runtime expression. Returns whether anything changed.
+static bool keepConstantBuiltinCallsAtRuntime(IRModule* module)
+{
+    List<KeyValuePair<IRCall*, Index>> calls;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func)
+            continue;
+        for (auto block : func->getBlocks())
+        {
+            for (auto child : block->getChildren())
+            {
+                auto call = as<IRCall>(child);
+                auto callee = call ? as<IRFunc>(call->getCallee()) : nullptr;
+                if (!callee || !isIntrinsicAsmWrapper(callee))
+                    continue;
+                auto arg = findConstantDomainError(getIntrinsicAsmName(callee), call);
+                if (arg >= 0)
+                    calls.add(KeyValuePair<IRCall*, Index>(call, arg));
+            }
+        }
+    }
+    IRBuilder builder(module);
+    for (auto& entry : calls)
+    {
+        auto call = entry.key;
+        auto arg = call->getArg(UInt(entry.value));
+        builder.setInsertBefore(call);
+        auto var = builder.emitVar(arg->getFullType());
+        builder.emitStore(var, arg);
+        call->setArg(UInt(entry.value), builder.emitLoad(var));
+    }
+    return calls.getCount() != 0;
+}
+
 // Returns true if every use of `addr` (through field/element addresses) is the destination of a store.
 static bool isOnlyStoredTo(IRInst* addr, List<IRInst*>& outStores, List<IRInst*>& outAddresses)
 {
@@ -3674,6 +3806,10 @@ Result linkAndOptimizeIR(
 
     // Run a final round of simplifications to clean up unused things after phi-elimination.
     SLANG_PASS(simplifyNonSSAIR, targetProgram, fastIRSimplificationOptions, sink);
+
+    // After the last simplification, so no later pass folds the variable back into a constant.
+    if (isWGPUTarget(targetRequest))
+        SLANG_PASS(keepConstantBuiltinCallsAtRuntime);
 
     // Metal rejects pointer-to-pointer types in buffer pointee types (e.g.
     // `device int* device*` as a struct field in a [[buffer(N)]] binding).
