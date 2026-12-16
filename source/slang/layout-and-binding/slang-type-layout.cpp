@@ -2888,6 +2888,20 @@ LayoutRulesImpl kWGSLConstantBufferLayoutRulesImpl_ = {
     &kWGSLObjectLayoutRulesImpl,
 };
 
+// Storage buffers under `-fvk-use-scalar-layout` or `-fvk-use-dx-layout`: every member aligned
+// to its scalar type, as in a D3D structured buffer. WGSL has no such layout natively;
+// `lowerBufferElementTypeToStorageType` stores vectors and matrices as arrays of scalars to get it.
+LayoutRulesImpl kWGSLScalarLayoutRulesImpl_ = {
+    &kWGSLLayoutRulesFamilyImpl,
+    &kDefaultLayoutRulesImpl,
+    &kWGSLObjectLayoutRulesImpl,
+};
+
+static bool usesWGSLScalarStorageLayout(CompilerOptionSet& compilerOptions)
+{
+    return compilerOptions.shouldUseScalarLayout() || compilerOptions.shouldUseDXLayout();
+}
+
 LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getAnyValueRules()
 {
     return &kGLSLAnyValueLayoutRulesImpl_;
@@ -2938,8 +2952,11 @@ LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getSpecializationConstantRules()
     return &kGLSLSpecializationConstantLayoutRulesImpl_;
 }
 
-LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getShaderStorageBufferRules(CompilerOptionSet&)
+LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getShaderStorageBufferRules(
+    CompilerOptionSet& compilerOptions)
 {
+    if (usesWGSLScalarStorageLayout(compilerOptions))
+        return &kWGSLScalarLayoutRulesImpl_;
     return &kStd430LayoutRulesImpl_;
 }
 
@@ -2958,8 +2975,11 @@ LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getHitAttributesParameterRules()
     return &kGLSLHitAttributesParameterLayoutRulesImpl_;
 }
 
-LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getStructuredBufferRules(CompilerOptionSet&)
+LayoutRulesImpl* WGSLLayoutRulesFamilyImpl::getStructuredBufferRules(
+    CompilerOptionSet& compilerOptions)
 {
+    if (usesWGSLScalarStorageLayout(compilerOptions))
+        return &kWGSLScalarLayoutRulesImpl_;
     return &kGLSLStructuredBufferLayoutRulesImpl_;
 }
 

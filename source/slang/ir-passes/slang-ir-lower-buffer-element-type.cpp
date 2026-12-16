@@ -1221,6 +1221,43 @@ struct LoweredElementTypeContext
         return config;
     }
 
+    // A vector stored as an array of scalars (WGSL natural-layout storage buffers) has no
+    // components to swizzle, so a swizzled store into one becomes a store per element. The element
+    // addresses are then rewritten to address the array like any other element access.
+    static void splitSwizzledStoresToScalarArray(
+        IRBuilder& builder,
+        IRCastStorageToLogicalBase* castInst)
+    {
+        {
+            auto storageType = tryGetPointedToType(&builder, castInst->getVal()->getDataType());
+            auto logicalType = tryGetPointedToType(&builder, castInst->getDataType());
+            if (!as<IRArrayTypeBase>(storageType) || !as<IRVectorType>(logicalType))
+                return;
+            List<IRSwizzledStore*> stores;
+            for (auto use = castInst->firstUse; use; use = use->nextUse)
+            {
+                auto store = as<IRSwizzledStore>(use->getUser());
+                if (store && store->getOperand(0) == castInst)
+                    stores.add(store);
+            }
+            for (auto store : stores)
+            {
+                builder.setInsertBefore(store);
+                auto source = store->getOperand(1);
+                auto sourceVectorType = as<IRVectorType>(source->getDataType());
+                for (UInt i = 0; i < store->getElementCount(); i++)
+                {
+                    auto elementAddr = builder.emitElementAddress(castInst, store->getElementIndex(i));
+                    auto element = sourceVectorType
+                                       ? builder.emitElementExtract(source, (IRIntegerValue)i)
+                                       : source;
+                    builder.emitStore(elementAddr, element);
+                }
+                store->removeAndDeallocate();
+            }
+        }
+    }
+
     void deferStorageToLogicalCasts(
         IRModule* module,
         List<IRCastStorageToLogicalBase*> castInstWorkList)
@@ -1240,6 +1277,7 @@ struct LoweredElementTypeContext
                 auto castInst = castInstWorkList[i];
                 auto ptrVal = castInst->getOperand(0);
                 auto config = getTypeLoweringConfigFromInst(castInst->getLayoutConfig());
+                splitSwizzledStoresToScalarArray(builder, castInst);
                 traverseUses(
                     castInst,
                     [&](IRUse* use)
@@ -2362,6 +2400,9 @@ struct LoweredElementTypeContext
         // vectors rather than ordinary vectors, so whole-row loads/stores need
         // a conversion between the row vector and its packed-vector storage.
         IRMetalPackedVectorType* minorPackedType = nullptr;
+        // On WGSL, matrices in natural-layout storage buffers are stored as arrays of scalar
+        // arrays, so whole-row loads/stores convert between the row vector and its array.
+        IRArrayType* minorScalarArrayType = nullptr;
         // The element type of the storage rows. It differs from the matrix element type for
         // `bool`, which is stored as `int` on direct SPIR-V.
         auto logicalElementType = matrixType->getElementType();
@@ -2371,6 +2412,9 @@ struct LoweredElementTypeContext
             minorPackedType = as<IRMetalPackedVectorType>(innerArrayType->getElementType());
             if (auto storageRowType = as<IRVectorType>(innerArrayType->getElementType()))
                 storageElementType = storageRowType->getElementType();
+            minorScalarArrayType = as<IRArrayType>(innerArrayType->getElementType());
+            if (minorScalarArrayType)
+                storageElementType = minorScalarArrayType->getElementType();
         }
         traverseUses(
             majorAddr,
@@ -2419,6 +2463,18 @@ struct LoweredElementTypeContext
                                 SLANG_ASSERT(vectorType);
                                 resultInst = builder.emitMakeVector(vectorType, 1, &resultInst);
                             }
+                            else if (minorScalarArrayType)
+                            {
+                                auto vectorType = as<IRVectorType>(user->getDataType());
+                                SLANG_ASSERT(vectorType);
+                                List<IRInst*> elements;
+                                for (IRIntegerValue i = 0; i < getIntVal(vectorType->getElementCount()); i++)
+                                    elements.add(castIfNeeded(
+                                        builder,
+                                        logicalElementType,
+                                        builder.emitElementExtract(resultInst, i)));
+                                resultInst = builder.emitMakeVector(vectorType, elements);
+                            }
                             else
                             {
                                 resultInst = castVectorToElementType(
@@ -2466,6 +2522,19 @@ struct LoweredElementTypeContext
                                 // Convert the logical row vector to its packed
                                 // storage form (MSL `packed_float3(float3)`).
                                 value = builder.emitMakeVector(minorPackedType, 1, &value);
+                            }
+                            else if (minorScalarArrayType)
+                            {
+                                List<IRInst*> elements;
+                                for (IRIntegerValue i = 0; i < getIntVal(minorScalarArrayType->getElementCount()); i++)
+                                    elements.add(castIfNeeded(
+                                        builder,
+                                        storageElementType,
+                                        builder.emitElementExtract(value, i)));
+                                value = builder.emitMakeArray(
+                                    minorScalarArrayType,
+                                    (UInt)elements.getCount(),
+                                    elements.getBuffer());
                             }
                             else
                             {
@@ -2561,6 +2630,18 @@ static IRTypeLayoutRuleName getTypeLayoutRuleNameFromOpAlways(
     return getTypeLayoutRuleNameFromOp(layoutTypeOp, defaultLayout).value_or(defaultLayout);
 }
 
+// The rule of a storage buffer without an explicit layout, once the global options that apply
+// to every target are handled. On WGSL (where Khronos-only options are skipped)
+// `-fvk-use-scalar-layout` selects the scalar rule for storage buffers; uniform buffers keep
+// std140, since WGSL requires 16-byte array strides in them.
+static IRTypeLayoutRuleName getStorageBufferDefaultRule(TargetProgram* target)
+{
+    if (target->getTargetReq()->getTarget() == CodeGenTarget::WGSL &&
+        target->getOptionSet().shouldUseScalarLayout())
+        return IRTypeLayoutRuleName::Natural;
+    return IRTypeLayoutRuleName::Std430;
+}
+
 IRTypeLayoutRuleName getTypeLayoutRuleNameForBuffer(TargetProgram* target, IRType* bufferType)
 {
     if (bufferType->getOp() == kIROp_ParameterBlockType && isMetalTarget(target->getTargetReq()))
@@ -2639,7 +2720,7 @@ IRTypeLayoutRuleName getTypeLayoutRuleNameForBuffer(TargetProgram* target, IRTyp
             auto layoutTypeOp = structBufferType->getDataLayout()
                                     ? structBufferType->getDataLayout()->getOp()
                                     : kIROp_DefaultBufferLayoutType;
-            return getTypeLayoutRuleNameFromOpAlways(layoutTypeOp, IRTypeLayoutRuleName::Std430);
+            return getTypeLayoutRuleNameFromOpAlways(layoutTypeOp, getStorageBufferDefaultRule(target));
         }
     case kIROp_ParameterBlockType:
     case kIROp_ConstantBufferType:
@@ -3608,7 +3689,12 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
     {
         auto scalarType = elementType;
         if (auto vectorType = as<IRVectorType>(elementType))
+        {
+            // A vector may need scalar-array storage; see `usesScalarArrayStorage`.
+            if (getIntVal(vectorType->getElementCount()) > 1)
+                return true;
             scalarType = vectorType->getElementType();
+        }
         if (as<IRHalfType>(scalarType) && isHalfStoredAsFloat())
             return true;
         return DefaultBufferElementTypeLoweringPolicy::needsElementLowering(elementType);
@@ -3618,7 +3704,182 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
     {
         if (as<IRHalfType>(matrixType->getElementType()) && isHalfStoredAsFloat())
             return true;
+        if (usesScalarArrayStorage(config))
+            return true;
         return DefaultBufferElementTypeLoweringPolicy::shouldLowerMatrixType(matrixType, config);
+    }
+
+    // Storage buffers laid out with the scalar (natural) rule, which `-fvk-use-scalar-layout`,
+    // `-fvk-use-dx-layout` and `ScalarDataLayout` select: every member is aligned to its scalar
+    // type, as in a D3D structured buffer (a `float3x4`, a `uint` and a `float` take 56 bytes, not
+    // 80). WGSL aligns a vector, and each column of a matrix, to its size (a `vec3<f32>` to 16
+    // bytes) whatever stride is declared, and has no packed vector type. Such buffers therefore
+    // store vectors, and the columns (or rows) of matrices, as arrays of scalars, which WGSL aligns
+    // to the scalar.
+    bool usesScalarArrayStorage(TypeLoweringConfig config)
+    {
+        return config.lowerToPhysicalType &&
+               config.layoutRuleName == IRTypeLayoutRuleName::Natural &&
+               config.addressSpace == AddressSpace::StorageBuffer;
+    }
+
+    // `value` converted to `type` (a storage or logical element type), or `value` itself.
+    static IRInst* castScalar(IRBuilder& builder, IRType* type, IRInst* value)
+    {
+        if (value->getDataType() == type)
+            return value;
+        return builder.emitCast(type, value);
+    }
+
+    // `array<T, count>` with the natural stride of `T`.
+    IRArrayType* getScalarArrayType(
+        IRBuilder& builder,
+        IRType* elementType,
+        IRIntegerValue count,
+        TypeLoweringConfig config)
+    {
+        IRSizeAndAlignment elementSizeAlignment;
+        getSizeAndAlignment(
+            target->getTargetReq(),
+            config.getLayoutRule(),
+            elementType,
+            &elementSizeAlignment);
+        return builder.getArrayType(
+            elementType,
+            builder.getIntValue(builder.getIntType(), count),
+            builder.getIntValue(builder.getIntType(), elementSizeAlignment.getStride()));
+    }
+
+    // Stores `vectorType` as an array of scalars (see `usesScalarArrayStorage`), converting at
+    // each access: `vec3<f32>(a[0], a[1], a[2])` to read, `array<f32, 3>(v.x, v.y, v.z)` to write.
+    LoweredElementTypeInfo lowerVectorToScalarArray(IRVectorType* vectorType, TypeLoweringConfig config)
+    {
+        IRBuilder builder(vectorType);
+        builder.setInsertAfter(vectorType);
+        auto logicalElementType = vectorType->getElementType();
+        auto storageElementType = getMatrixStorageElementType(logicalElementType, config);
+        auto elementCount = getIntVal(vectorType->getElementCount());
+        auto arrayType = getScalarArrayType(builder, storageElementType, elementCount, config);
+        maybeAddPhysicalTypeDecoration(builder, arrayType, config);
+
+        auto refArrayType = builder.getRefParamType(arrayType, AddressSpace::Generic);
+
+        builder.setInsertAfter(arrayType);
+        auto unpack = builder.createFunc();
+        {
+            unpack->setFullType(builder.getFuncType(1, (IRType**)&refArrayType, vectorType));
+            builder.addNameHintDecoration(unpack, UnownedStringSlice("unpackVector"));
+            builder.addForceInlineDecoration(unpack);
+            builder.setInsertInto(unpack);
+            builder.emitBlock();
+            auto array = builder.emitLoad(builder.emitParam(refArrayType));
+            List<IRInst*> elements;
+            for (IRIntegerValue i = 0; i < elementCount; i++)
+                elements.add(castScalar(builder, logicalElementType, builder.emitElementExtract(array, i)));
+            builder.emitReturn(builder.emitMakeVector(vectorType, elements));
+        }
+
+        builder.setInsertAfter(arrayType);
+        auto pack = builder.createFunc();
+        {
+            IRType* paramTypes[] = {refArrayType, vectorType};
+            pack->setFullType(builder.getFuncType(2, paramTypes, builder.getVoidType()));
+            builder.addNameHintDecoration(pack, UnownedStringSlice("packVector"));
+            builder.addForceInlineDecoration(pack);
+            builder.setInsertInto(pack);
+            builder.emitBlock();
+            auto outParam = builder.emitParam(refArrayType);
+            auto vector = builder.emitParam(vectorType);
+            List<IRInst*> elements;
+            for (IRIntegerValue i = 0; i < elementCount; i++)
+                elements.add(castScalar(builder, storageElementType, builder.emitElementExtract(vector, i)));
+            builder.emitStore(
+                outParam,
+                builder.emitMakeArray(arrayType, (UInt)elements.getCount(), elements.getBuffer()));
+            builder.emitReturn();
+        }
+
+        LoweredElementTypeInfo info = {};
+        info.originalType = vectorType;
+        info.loweredType = arrayType;
+        info.convertLoweredToOriginal = unpack;
+        info.convertOriginalToLowered = pack;
+        return info;
+    }
+
+    // Stores `matrixType` as a struct holding an array of its columns (column-major) or rows, each
+    // an array of scalars (see `usesScalarArrayStorage`).
+    LoweredElementTypeInfo lowerMatrixToScalarArrays(IRMatrixType* matrixType, TypeLoweringConfig config)
+    {
+        IRBuilder builder(matrixType);
+        builder.setInsertAfter(matrixType);
+        bool isColMajor = getIntVal(matrixType->getLayout()) == SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
+        auto rowCount = getIntVal(matrixType->getRowCount());
+        auto colCount = getIntVal(matrixType->getColumnCount());
+        auto majorCount = isColMajor ? colCount : rowCount;
+        auto minorCount = isColMajor ? rowCount : colCount;
+        auto storageElementType = getMatrixStorageElementType(matrixType->getElementType(), config);
+
+        auto structType = builder.createStructType();
+        maybeAddPhysicalTypeDecoration(builder, structType, config);
+        StringBuilder nameSB;
+        nameSB << "_MatrixStorage_";
+        getTypeNameHint(nameSB, matrixType->getElementType());
+        nameSB << rowCount << "x" << colCount;
+        if (isColMajor)
+            nameSB << "_ColMajor";
+        nameSB << "_scalar";
+        builder.addNameHintDecoration(structType, nameSB.produceString().getUnownedSlice());
+        auto structKey = builder.createStructKey();
+        builder.addNameHintDecoration(structKey, UnownedStringSlice("data"));
+        auto minorArrayType = getScalarArrayType(builder, storageElementType, minorCount, config);
+        auto majorArrayType = getScalarArrayType(builder, minorArrayType, majorCount, config);
+        builder.createStructField(structType, structKey, majorArrayType);
+
+        builder.setInsertAfter(structType);
+        auto pack = builder.createFunc();
+        {
+            auto refStructType = builder.getRefParamType(structType, AddressSpace::Generic);
+            IRType* paramTypes[] = {refStructType, matrixType};
+            pack->setFullType(builder.getFuncType(2, paramTypes, builder.getVoidType()));
+            builder.addNameHintDecoration(pack, UnownedStringSlice("packMatrix"));
+            builder.addForceInlineDecoration(pack);
+            builder.setInsertInto(pack);
+            builder.emitBlock();
+            auto outParam = builder.emitParam(refStructType);
+            auto matrix = builder.emitParam(matrixType);
+            List<IRInst*> minorArrays;
+            for (IRIntegerValue i = 0; i < majorCount; i++)
+            {
+                List<IRInst*> elements;
+                for (IRIntegerValue j = 0; j < minorCount; j++)
+                {
+                    auto row = builder.emitElementExtract(matrix, isColMajor ? j : i);
+                    auto element = builder.emitElementExtract(row, isColMajor ? i : j);
+                    elements.add(castScalar(builder, storageElementType, element));
+                }
+                minorArrays.add(builder.emitMakeArray(
+                    minorArrayType,
+                    (UInt)elements.getCount(),
+                    elements.getBuffer()));
+            }
+            auto majorArray = builder.emitMakeArray(
+                majorArrayType,
+                (UInt)minorArrays.getCount(),
+                minorArrays.getBuffer());
+            builder.emitStore(outParam, builder.emitMakeStruct(structType, 1, &majorArray));
+            builder.emitReturn();
+        }
+
+        LoweredElementTypeInfo info = {};
+        info.originalType = matrixType;
+        info.loweredType = structType;
+        info.loweredInnerArrayType = majorArrayType;
+        info.loweredInnerStructKey = structKey;
+        // Extracting an element reads an array of scalars as it reads a vector.
+        info.convertLoweredToOriginal = createMatrixUnpackFunc(matrixType, structType, structKey);
+        info.convertOriginalToLowered = pack;
+        return info;
     }
 
     // WGSL `bool` is not host-shareable, so it cannot appear in uniform or storage buffers.
@@ -3626,6 +3887,16 @@ struct WGSLBufferElementTypeLoweringPolicy : DefaultBufferElementTypeLoweringPol
     // and convert at each access.
     LoweredElementTypeInfo lowerLeafLogicalType(IRType* type, TypeLoweringConfig config) override
     {
+        if (usesScalarArrayStorage(config))
+        {
+            if (auto vectorType = as<IRVectorType>(type))
+            {
+                if (getIntVal(vectorType->getElementCount()) > 1)
+                    return lowerVectorToScalarArray(vectorType, config);
+            }
+            else if (auto matrixType = as<IRMatrixType>(type))
+                return lowerMatrixToScalarArrays(matrixType, config);
+        }
         auto scalarType = type;
         auto vectorType = as<IRVectorType>(type);
         if (vectorType)
