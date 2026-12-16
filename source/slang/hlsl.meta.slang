@@ -8197,6 +8197,24 @@ $}
     }
 };
 
+// HLSL (DXC) converts a non-integer index to `uint` (`buffer[x * width + y]` with a float `x`, HDRP's
+// FullScreenDebug.hlsl). The generic subscript above takes integer types only, so such an index resolved to the
+// `int` subscript of the array interfaces, which is not an l-value: an atomic on the element (E30047) or a store to it
+// (E30011) was rejected. This overload keeps the element a reference. An extension, so that the member above stays
+// the better match for every integer index.
+__generic<T, L : IBufferDataLayout>
+extension $(item.typeName)<T, L>
+{
+    __subscript(uint index) -> T
+    {
+        [__NoSideEffect]
+        [nonmutating]
+        __intrinsic_op($(kIROp_RWStructuredBufferGetElementPtr))
+        [require(cpp_cuda_glsl_hlsl_metal_spirv_wgsl_llvm, structuredbuffer_rw)]
+        ref;
+    }
+}
+
 ${
 }
 $}
