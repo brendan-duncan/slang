@@ -837,6 +837,11 @@ struct SPIRVLegalizationContext : public SourceEmitterBase
         auto result = AddressSpace::Generic;
         for (auto rr : varLayout->getOffsetAttrs())
         {
+            // A subpass input's attachment index is not storage. With register shifts the input
+            // itself is laid out as a ShaderResource (t register), whose address space would
+            // otherwise conflict with the Generic one of the index.
+            if (rr->getResourceKind() == LayoutResourceKind::InputAttachmentIndex)
+                continue;
             auto addressSpace = getAddressSpaceFromGlobalParamResourceKind(rr->getResourceKind());
             // If we haven't inferred a storage class yet, use the one we just found.
             if (result == AddressSpace::Generic)
