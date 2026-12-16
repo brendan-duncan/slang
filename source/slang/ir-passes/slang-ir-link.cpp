@@ -102,9 +102,69 @@ struct WitnessTableCloneInfo : RefObject
     Dictionary<UnownedStringSlice, IRWitnessTableEntry*> deferredEntries;
 };
 
+// A value of the link-time constant evaluation that the final code-generation link uses to
+// leave out code that is dead for the program being linked (see `planLinkTimeBranches`):
+// not known yet, a known integer, bool or floating-point constant, or not a link-time constant.
+struct LinkTimeValue
+{
+    enum class Kind : uint8_t
+    {
+        Unknown,
+        Constant,
+        Varying,
+    };
+    Kind kind = Kind::Unknown;
+    bool isFloat = false;
+    IRIntegerValue value = 0;
+    IRFloatingPointValue floatValue = 0;
+
+    static LinkTimeValue constant(IRIntegerValue v)
+    {
+        LinkTimeValue result;
+        result.kind = Kind::Constant;
+        result.value = v;
+        return result;
+    }
+    static LinkTimeValue constantFloat(IRFloatingPointValue v)
+    {
+        LinkTimeValue result;
+        result.kind = Kind::Constant;
+        result.isFloat = true;
+        result.floatValue = v;
+        return result;
+    }
+    static LinkTimeValue varying()
+    {
+        LinkTimeValue result;
+        result.kind = Kind::Varying;
+        return result;
+    }
+    bool isConstant() const { return kind == Kind::Constant; }
+    bool isUnknown() const { return kind == Kind::Unknown; }
+    // A constant usable as a branch condition.
+    bool isIntConstant() const { return kind == Kind::Constant && !isFloat; }
+    bool operator==(const LinkTimeValue& other) const
+    {
+        if (kind != other.kind)
+            return false;
+        if (kind != Kind::Constant)
+            return true;
+        return isFloat == other.isFloat &&
+               (isFloat ? floatValue == other.floatValue : value == other.value);
+    }
+};
+
 struct IRSpecContextBase
 {
     IRSharedSpecContext* shared;
+
+    // Link-time values of global constants and of calls to constant functions, by original
+    // inst, and for a constant function the inlining round that folds it (see
+    // `evalLinkTimeGlobal`).
+    Dictionary<IRInst*, LinkTimeValue> linkTimeGlobalValues;
+    Dictionary<IRInst*, int> linkTimeFuncLevels;
+    // Values the walk over left-out code has visited (see `walkLeftOutInst`).
+    HashSet<IRInst*> leftOutVisited;
 
     IRSharedSpecContext* getShared() { return shared; }
 
@@ -938,6 +998,620 @@ IRInterfaceType* cloneInterfaceTypeImpl(
     return clonedInterface;
 }
 
+bool isBetterForTarget(IRSpecContext* context, IRInst* newVal, IRInst* oldVal);
+
+// Collects the insts of `block` that only auto-diff annotations need: the local `IRAnnotation`s
+// themselves, and side-effect-free insts whose every use is such an inst. Core-module generics
+// such as `vector<T,N>.dzero` compute, in their generic block, the forward/backward
+// differentiable witnesses of their requirements only to annotate them. Cloning those lookups
+// registers the differentiable requirement keys for on-demand witness-table cloning, which pulls
+// the derivative machinery of `float`/`half` into every program. When auto-diff link artifacts
+// may be pruned (see `canPruneAutodiffLinkArtifacts`), local annotations are dropped like the
+// module-scope ones, and so are the insts that only they use.
+static void collectAnnotationOnlyInsts(IRBlock* block, HashSet<IRInst*>& outInsts)
+{
+    bool hasAnnotation = false;
+    for (auto inst : block->getChildren())
+    {
+        if (inst->getOp() == kIROp_Annotation)
+        {
+            hasAnnotation = true;
+            break;
+        }
+    }
+    if (!hasAnnotation)
+        return;
+
+    // Users follow their operands within a block, so a reverse walk classifies the users first.
+    for (auto inst = block->getLastChild(); inst; inst = inst->getPrevInst())
+    {
+        if (inst->getOp() == kIROp_Annotation)
+        {
+            outInsts.add(inst);
+            continue;
+        }
+        if (as<IRParam>(inst) || as<IRTerminatorInst>(inst) || !inst->hasUses() ||
+            inst->mightHaveSideEffects())
+            continue;
+        bool onlyAnnotationUses = true;
+        for (auto use = inst->firstUse; use; use = use->nextUse)
+        {
+            if (!outInsts.contains(use->getUser()))
+            {
+                onlyAnnotationUses = false;
+                break;
+            }
+        }
+        if (onlyAnnotationUses)
+            outInsts.add(inst);
+    }
+}
+
+// The definition that linking selects for `originalVal`, as `cloneGlobalValueWithLinkage` does.
+static IRInst* findLinkedDefinition(IRSpecContext* context, IRInst* originalVal)
+{
+    auto linkage = originalVal->findDecoration<IRLinkageDecoration>();
+    if (!linkage)
+        return originalVal;
+    IRInst* bestVal = nullptr;
+    for (IRSpecSymbol* ss = context->findSymbols(linkage->getMangledName()); ss;
+         ss = ss->nextWithSameName)
+    {
+        if (isBetterForTarget(context, ss->irGlobalValue, bestVal))
+            bestVal = ss->irGlobalValue;
+    }
+    return bestVal ? bestVal : originalVal;
+}
+
+static LinkTimeValue evalLinkTimeLiteral(IRInst* inst)
+{
+    if (auto boolLit = as<IRBoolLit>(inst))
+        return LinkTimeValue::constant(boolLit->getValue() ? 1 : 0);
+    if (auto intLit = as<IRIntLit>(inst))
+        return LinkTimeValue::constant(intLit->getValue());
+    if (auto floatLit = as<IRFloatLit>(inst))
+        return LinkTimeValue::constantFloat(floatLit->getValue());
+    return LinkTimeValue::varying();
+}
+
+static LinkTimeValue meetLinkTimeValues(LinkTimeValue a, LinkTimeValue b)
+{
+    if (a.isUnknown())
+        return b;
+    if (b.isUnknown() || a == b)
+        return a;
+    return LinkTimeValue::varying();
+}
+
+static LinkTimeValue evalLinkTimeGlobal(IRSpecContext* context, IRInst* originalVal, int* outLevel);
+
+// Which blocks of an original function the final link clones, and which of its conditional
+// terminators it replaces by a direct branch, because their condition is a link-time constant.
+struct LinkTimeBranchPlan
+{
+    // Blocks reachable from the entry when constant conditions are followed.
+    HashSet<IRBlock*> executed;
+    // Executed blocks, and blocks that the cloned code names without branching to them (a
+    // loop's break or continue block that no executed branch reaches). The latter are cloned
+    // as a block holding only `unreachable`, as SCCP leaves them.
+    HashSet<IRBlock*> referenced;
+    // Conditional terminators with a constant condition, and the block they branch to.
+    Dictionary<IRInst*, IRBlock*> foldedTerminators;
+};
+
+static IRBlock* findConstantSwitchTarget(IRSwitch* switchInst, IRIntegerValue value)
+{
+    for (UInt cc = 0; cc < switchInst->getCaseCount(); ++cc)
+    {
+        auto caseVal = as<IRIntLit>(switchInst->getCaseValue(cc));
+        if (!caseVal)
+            return nullptr;
+        if (caseVal->getValue() == value)
+            return switchInst->getCaseLabel(cc);
+    }
+    return switchInst->getDefaultLabel();
+}
+
+// A small sparse conditional constant propagation over one original function (`run`), or over
+// the module-scope expression that initializes a global constant. Values are literals, link-time global
+// constants, calls to constant functions, block parameters, and `not`, `and`, `or`,
+// comparisons and `select` of those. It folds only what the pipeline folds later anyway:
+// `replaceGlobalConstants` and SCCP fold the constants, the constant-function rounds in
+// `linkAndOptimizeIR` inline the calls, and `foldConstantLogicalOps` folds `and`/`or` with
+// one constant operand and `select` with a constant condition.
+struct LinkTimeAnalysis
+{
+    IRSpecContext* context;
+    // The function `run` analyses. Only the parameters of its blocks can be not yet known; any
+    // other parameter (such as one of an enclosing generic) is varying.
+    IRGlobalValueWithCode* func = nullptr;
+    Dictionary<IRInst*, LinkTimeValue> paramValues;
+    Dictionary<IRInst*, LinkTimeValue> memo;
+    HashSet<IRBlock*> executed;
+    HashSet<IRInst*> forcedVarying;
+    // The highest inlining round among the constant functions whose calls were folded.
+    int maxCalleeLevel = 0;
+
+    LinkTimeAnalysis(IRSpecContext* inContext)
+        : context(inContext)
+    {
+    }
+
+    LinkTimeValue eval(IRInst* inst, int depth = 0)
+    {
+        switch (inst->getOp())
+        {
+        case kIROp_BoolLit:
+        case kIROp_IntLit:
+        case kIROp_FloatLit:
+            return evalLinkTimeLiteral(inst);
+        case kIROp_GlobalConstant:
+            return evalLinkTimeGlobal(context, inst, nullptr);
+        case kIROp_Param:
+            if (!func || !inst->getParent() || inst->getParent()->getParent() != func)
+                return LinkTimeValue::varying();
+            if (auto found = paramValues.tryGetValue(inst))
+                return *found;
+            return LinkTimeValue();
+        default:
+            break;
+        }
+        if (depth > 16)
+            return LinkTimeValue::varying();
+        if (auto found = memo.tryGetValue(inst))
+            return *found;
+        LinkTimeValue result = LinkTimeValue::varying();
+        switch (inst->getOp())
+        {
+        case kIROp_Call:
+            {
+                auto callee = as<IRCall>(inst)->getCallee();
+                if (as<IRFunc>(callee) && callee->getParent() &&
+                    callee->getParent()->getOp() == kIROp_ModuleInst)
+                {
+                    int level = 0;
+                    result = evalLinkTimeGlobal(context, callee, &level);
+                    if (result.isConstant() && level > maxCalleeLevel)
+                        maxCalleeLevel = level;
+                }
+                break;
+            }
+        case kIROp_Not:
+            {
+                auto operand = eval(inst->getOperand(0), depth + 1);
+                if (operand.isIntConstant())
+                    result = LinkTimeValue::constant(operand.value ? 0 : 1);
+                else if (operand.isUnknown())
+                    result = operand;
+                break;
+            }
+        case kIROp_And:
+        case kIROp_Or:
+        case kIROp_BitAnd:
+        case kIROp_BitOr:
+            {
+                if (!as<IRBoolType>(inst->getDataType()) || inst->getOperandCount() != 2)
+                    break;
+                const bool isAnd = inst->getOp() == kIROp_And || inst->getOp() == kIROp_BitAnd;
+                auto left = eval(inst->getOperand(0), depth + 1);
+                auto right = eval(inst->getOperand(1), depth + 1);
+                // `and(false, x)` is false and `or(true, x)` is true, whatever `x` is.
+                const IRIntegerValue absorbing = isAnd ? 0 : 1;
+                auto absorbs = [&](const LinkTimeValue& v)
+                { return v.isIntConstant() && (v.value != 0) == (absorbing != 0); };
+                if (absorbs(left) || absorbs(right))
+                    result = LinkTimeValue::constant(absorbing);
+                else if (left.isIntConstant() && right.isIntConstant())
+                    result = LinkTimeValue::constant(1 - absorbing);
+                else if (left.isUnknown() || right.isUnknown())
+                    result = LinkTimeValue();
+                break;
+            }
+        case kIROp_Eql:
+        case kIROp_Neq:
+        case kIROp_Less:
+        case kIROp_Greater:
+        case kIROp_Leq:
+        case kIROp_Geq:
+            {
+                auto left = eval(inst->getOperand(0), depth + 1);
+                auto right = eval(inst->getOperand(1), depth + 1);
+                if (left.isConstant() && right.isConstant() && left.isFloat == right.isFloat &&
+                    (left.isFloat || (left.value >= 0 && right.value >= 0)))
+                {
+                    // Compared directly, so that a NaN compares unequal and unordered.
+                    auto compare = [&](auto a, auto b)
+                    {
+                        switch (inst->getOp())
+                        {
+                        case kIROp_Eql:
+                            return a == b;
+                        case kIROp_Neq:
+                            return a != b;
+                        case kIROp_Less:
+                            return a < b;
+                        case kIROp_Greater:
+                            return a > b;
+                        case kIROp_Leq:
+                            return a <= b;
+                        default:
+                            return a >= b;
+                        }
+                    };
+                    const bool truth = left.isFloat ? compare(left.floatValue, right.floatValue)
+                                                    : compare(left.value, right.value);
+                    result = LinkTimeValue::constant(truth ? 1 : 0);
+                }
+                else if (left.isUnknown() || right.isUnknown())
+                    result = LinkTimeValue();
+                break;
+            }
+        case kIROp_Select:
+            {
+                auto cond = eval(inst->getOperand(0), depth + 1);
+                if (cond.isIntConstant())
+                {
+                    auto chosen = inst->getOperand(cond.value ? 1 : 2);
+                    if (chosen->getDataType() && chosen->getDataType() == inst->getDataType())
+                        result = eval(chosen, depth + 1);
+                }
+                else if (cond.isUnknown())
+                    result = LinkTimeValue();
+                break;
+            }
+        default:
+            break;
+        }
+        memo[inst] = result;
+        return result;
+    }
+
+    // The block a conditional terminator goes to when its condition is a constant.
+    IRBlock* findConstantTarget(IRInst* terminator, LinkTimeValue& outCond)
+    {
+        if (auto condBranch = as<IRConditionalBranch>(terminator))
+        {
+            outCond = eval(condBranch->getCondition());
+            if (outCond.isIntConstant())
+                return outCond.value ? condBranch->getTrueBlock() : condBranch->getFalseBlock();
+        }
+        else if (auto switchInst = as<IRSwitch>(terminator))
+        {
+            outCond = eval(switchInst->getCondition());
+            if (outCond.isIntConstant())
+                return findConstantSwitchTarget(switchInst, outCond.value);
+        }
+        return nullptr;
+    }
+
+    // Finds the executed blocks of `func`, following only the taken side of a conditional
+    // branch with a constant condition.
+    void run(IRGlobalValueWithCode* inFunc)
+    {
+        func = inFunc;
+        auto entry = func->getFirstBlock();
+        for (auto param : entry->getParams())
+            paramValues[param] = LinkTimeValue::varying();
+        executed.add(entry);
+
+        bool changed = true;
+        auto flowTo = [&](IRBlock* target, IRUnconditionalBranch* branch)
+        {
+            if (executed.add(target))
+                changed = true;
+            UInt index = 0;
+            for (auto param : target->getParams())
+            {
+                LinkTimeValue incoming = LinkTimeValue::varying();
+                if (branch && index < branch->getArgCount())
+                    incoming = eval(branch->getArg(index));
+                index++;
+                LinkTimeValue old;
+                if (auto found = paramValues.tryGetValue(param))
+                    old = *found;
+                auto updated = meetLinkTimeValues(old, incoming);
+                if (!(updated == old))
+                {
+                    paramValues[param] = updated;
+                    changed = true;
+                }
+            }
+        };
+        for (;;)
+        {
+            while (changed)
+            {
+                changed = false;
+                memo.clear();
+                for (auto block : func->getBlocks())
+                {
+                    if (!executed.contains(block))
+                        continue;
+                    auto terminator = block->getTerminator();
+                    if (!terminator)
+                        continue;
+                    if (auto branch = as<IRUnconditionalBranch>(terminator))
+                    {
+                        flowTo(branch->getTargetBlock(), branch);
+                        continue;
+                    }
+                    if (as<IRConditionalBranch>(terminator) || as<IRSwitch>(terminator))
+                    {
+                        LinkTimeValue cond;
+                        if (auto target = findConstantTarget(terminator, cond))
+                        {
+                            flowTo(target, nullptr);
+                            continue;
+                        }
+                        // An unknown condition waits for its operands, unless the fixed point
+                        // was reached without them (see below).
+                        if (cond.isUnknown() && !forcedVarying.contains(terminator))
+                            continue;
+                    }
+                    for (UInt i = 0; i < terminator->getOperandCount(); ++i)
+                    {
+                        if (auto target = as<IRBlock>(terminator->getOperand(i)))
+                        {
+                            // The merge block of an `ifElse` or the break block of a `switch`
+                            // is only reached through the branches inside.
+                            if (auto ifElse = as<IRIfElse>(terminator);
+                                ifElse && target == ifElse->getAfterBlock() &&
+                                target != ifElse->getTrueBlock() &&
+                                target != ifElse->getFalseBlock())
+                                continue;
+                            if (auto switchInst = as<IRSwitch>(terminator);
+                                switchInst && i == 1)
+                                continue;
+                            flowTo(target, nullptr);
+                        }
+                    }
+                }
+            }
+            // A condition that is still unknown at the fixed point depends on values that
+            // never became known; treat it as varying and propagate again.
+            memo.clear();
+            for (auto block : func->getBlocks())
+            {
+                if (!executed.contains(block))
+                    continue;
+                auto terminator = block->getTerminator();
+                if (!as<IRConditionalBranch>(terminator) && !as<IRSwitch>(terminator))
+                    continue;
+                LinkTimeValue cond;
+                if (!findConstantTarget(terminator, cond) && cond.isUnknown() &&
+                    forcedVarying.add(terminator))
+                    changed = true;
+            }
+            if (!changed)
+                break;
+        }
+        memo.clear();
+    }
+};
+
+// The link-time value of a global constant, or of a call to a function that returns a
+// link-time constant. `outLevel` receives the constant-function inlining round that folds
+// such a call: 1 for a function whose body is only `return <constant>` (the form of Unity's
+// `KW_IsEnabled()` keyword switches), one more for each level of wrapper whose result is a
+// constant once its callees are inlined. The test mirrors `markConstantFunctionsForceInline`
+// and its rounds in `linkAndOptimizeIR`, so that nothing is folded here that the pipeline would
+// keep.
+static LinkTimeValue evalLinkTimeGlobal(IRSpecContext* context, IRInst* originalVal, int* outLevel)
+{
+    if (auto found = context->linkTimeGlobalValues.tryGetValue(originalVal))
+    {
+        if (outLevel)
+        {
+            auto foundLevel = context->linkTimeFuncLevels.tryGetValue(originalVal);
+            *outLevel = foundLevel ? *foundLevel : 0;
+        }
+        return *found;
+    }
+    // Guards against cycles through global constants and recursive functions.
+    context->linkTimeGlobalValues[originalVal] = LinkTimeValue::varying();
+
+    // The pipeline has four rounds of constant-function inlining; stay below that.
+    const int kMaxLevel = 3;
+    LinkTimeValue result = LinkTimeValue::varying();
+    int level = 0;
+    auto def = findLinkedDefinition(context, originalVal);
+    if (auto globalConstant = as<IRGlobalConstant>(def))
+    {
+        if (auto val = globalConstant->getValue())
+        {
+            LinkTimeAnalysis analysis(context);
+            result = analysis.eval(val);
+            if (analysis.maxCalleeLevel != 0)
+                result = LinkTimeValue::varying();
+        }
+    }
+    else if (auto func = as<IRFunc>(def); func && func->getFirstBlock())
+    {
+        bool eligible = true;
+        for (auto decor : func->getDecorations())
+        {
+            switch (decor->getOp())
+            {
+            case kIROp_EntryPointDecoration:
+            case kIROp_TargetIntrinsicDecoration:
+            case kIROp_NoInlineDecoration:
+            case kIROp_ForceInlineDecoration:
+                eligible = false;
+                break;
+            default:
+                break;
+            }
+        }
+        if (eligible)
+        {
+            LinkTimeAnalysis analysis(context);
+            analysis.run(func);
+            LinkTimeValue returned;
+            for (auto block : func->getBlocks())
+            {
+                if (!analysis.executed.contains(block) || !eligible)
+                    continue;
+                for (auto inst : block->getChildren())
+                {
+                    if (as<IRParam>(inst))
+                        continue;
+                    if (auto ret = as<IRReturn>(inst))
+                    {
+                        returned = meetLinkTimeValues(returned, analysis.eval(ret->getVal()));
+                    }
+                    else if (as<IRConditionalBranch>(inst) || as<IRSwitch>(inst))
+                    {
+                        LinkTimeValue cond;
+                        if (!analysis.findConstantTarget(inst, cond))
+                            eligible = false;
+                    }
+                    else if (inst->getOp() == kIROp_UnconditionalBranch)
+                    {
+                    }
+                    else if (!analysis.eval(inst).isConstant())
+                    {
+                        // Anything else must fold away: a loop, a call that is not to a
+                        // constant function, or any other non-constant inst keeps the body
+                        // from becoming `return <constant>`.
+                        eligible = false;
+                    }
+                    if (!eligible)
+                        break;
+                }
+            }
+            level = 1 + analysis.maxCalleeLevel;
+            if (eligible && returned.isConstant() && level <= kMaxLevel)
+                result = returned;
+        }
+    }
+    context->linkTimeGlobalValues[originalVal] = result;
+    if (result.isConstant() && level)
+        context->linkTimeFuncLevels[originalVal] = level;
+    if (outLevel)
+        *outLevel = result.isConstant() ? level : 0;
+    return result;
+}
+
+bool shouldDeepCloneWitnessTable(IRSpecContextBase* context, IRWitnessTable* table);
+static void walkLeftOutValue(IRSpecContext* context, IRInst* value);
+
+// Code that a constant branch leaves out of the link is still walked, in the order the clone
+// would have visited it, to clone each global shader parameter it reaches at the point where
+// cloning it would have. Every parameter of the program layout is linked anyway (the
+// global-scope layout clone below references them all), but the order of the parameters in the
+// linked module is the order in which they are first reached, and that order decides the order
+// of resource declarations in the output (and with `-no-hlsl-binding`, the registers that dxc
+// assigns). Nothing else is cloned.
+//
+// Only values that carry code can lead to a parameter, so types, keys, layouts and constants
+// are not walked.
+static void walkLeftOutInst(IRSpecContext* context, IRInst* inst)
+{
+    for (UInt i = 0; i < inst->getOperandCount(); ++i)
+        walkLeftOutValue(context, inst->getOperand(i));
+    // As `cloneWitnessTableImpl`, a witness table clones its decorations and the entries it
+    // clones eagerly; the other entries are cloned (after every parameter) only if looked up.
+    auto table = as<IRWitnessTable>(inst);
+    const bool deep = table && shouldDeepCloneWitnessTable(context, table);
+    for (auto child : inst->getDecorationsAndChildren())
+    {
+        auto entry = as<IRWitnessTableEntry>(child);
+        if (table && entry && !deep && !as<IRBuiltinRequirementKey>(entry->getRequirementKey()))
+            continue;
+        walkLeftOutInst(context, child);
+    }
+}
+
+static void walkLeftOutValue(IRSpecContext* context, IRInst* value)
+{
+    if (!value)
+        return;
+    auto parent = value->getParent();
+    if (!parent || parent->getOp() != kIROp_ModuleInst)
+        return;
+    switch (value->getOp())
+    {
+    case kIROp_GlobalParam:
+    case kIROp_Func:
+    case kIROp_Generic:
+    case kIROp_Specialize:
+    case kIROp_WitnessTable:
+    case kIROp_GlobalVar:
+        break;
+    default:
+        return;
+    }
+    if (findClonedValue(context, value) || !context->leftOutVisited.add(value))
+        return;
+    if (as<IRGlobalParam>(value))
+    {
+        cloneValue(context, value);
+        return;
+    }
+    IRInst* def = value;
+    if (value->findDecoration<IRLinkageDecoration>())
+    {
+        def = findLinkedDefinition(context, value);
+        if (def != value && (findClonedValue(context, def) || !context->leftOutVisited.add(def)))
+            return;
+    }
+    walkLeftOutInst(context, def);
+}
+
+// Plans the blocks of `func` to clone in the final link. Returns false (clone everything) when
+// no conditional terminator has a link-time constant condition.
+static bool planLinkTimeBranches(IRSpecContext* context, IRFunc* func, LinkTimeBranchPlan& plan)
+{
+    auto entry = func->getFirstBlock();
+    if (!entry || entry == func->getLastBlock())
+        return false;
+    bool hasConditional = false;
+    for (auto block : func->getBlocks())
+    {
+        auto terminator = block->getTerminator();
+        if (as<IRConditionalBranch>(terminator) || as<IRSwitch>(terminator))
+        {
+            hasConditional = true;
+            break;
+        }
+    }
+    if (!hasConditional)
+        return false;
+
+    LinkTimeAnalysis analysis(context);
+    analysis.run(func);
+    for (auto block : func->getBlocks())
+    {
+        if (!analysis.executed.contains(block))
+            continue;
+        auto terminator = block->getTerminator();
+        LinkTimeValue cond;
+        if (auto target = analysis.findConstantTarget(terminator, cond))
+            plan.foldedTerminators[terminator] = target;
+    }
+    if (plan.foldedTerminators.getCount() == 0)
+        return false;
+
+    plan.executed = _Move(analysis.executed);
+    for (auto block : func->getBlocks())
+    {
+        if (!plan.executed.contains(block))
+            continue;
+        plan.referenced.add(block);
+        for (auto inst : block->getChildren())
+        {
+            if (plan.foldedTerminators.containsKey(inst))
+                continue;
+            for (UInt i = 0; i < inst->getOperandCount(); ++i)
+            {
+                if (auto target = as<IRBlock>(inst->getOperand(i)))
+                    plan.referenced.add(target);
+            }
+        }
+    }
+    return true;
+}
+
 void cloneGlobalValueWithCodeCommon(
     IRSpecContextBase* context,
     IRGlobalValueWithCode* clonedValue,
@@ -953,6 +1627,20 @@ void cloneGlobalValueWithCodeCommon(
     cloneExtraDecorations(context, clonedValue, originalValues);
     clonedValue->setFullType((IRType*)cloneValue(context, originalValue->getFullType()));
 
+    // In the final code-generation link, a conditional branch on a link-time constant (such as
+    // a keyword switch) clones only the side it takes, so the code, callees, parameters and
+    // strings that only the other side uses are never linked into this program.
+    LinkTimeBranchPlan plan;
+    bool pruneBranches = false;
+    if (context->getShared()->isFinalCodegenLink && originalValue->getOp() == kIROp_Func)
+    {
+        pruneBranches = planLinkTimeBranches(
+            static_cast<IRSpecContext*>(context),
+            cast<IRFunc>(originalValue),
+            plan);
+    }
+    const bool pruneAnnotations = context->getShared()->canPruneAutodiffLinkArtifacts();
+
     // We will walk through the blocks of the function, and clone each of them.
     //
     // We need to create the cloned blocks first, and then walk through them,
@@ -961,6 +1649,8 @@ void cloneGlobalValueWithCodeCommon(
     for (auto originalBlock = originalValue->getFirstBlock(); originalBlock;
          originalBlock = originalBlock->getNextBlock())
     {
+        if (pruneBranches && !plan.referenced.contains(originalBlock))
+            continue;
         IRBlock* clonedBlock = builder->createBlock();
         clonedValue->addBlock(clonedBlock);
         registerClonedValue(context, clonedBlock, originalBlock);
@@ -984,19 +1674,37 @@ void cloneGlobalValueWithCodeCommon(
     // Okay, now we are in a good position to start cloning
     // the instructions inside the blocks.
     {
-        IRBlock* ob = originalValue->getFirstBlock();
         IRBlock* cb = clonedValue->getFirstBlock();
         struct ParamCloneInfo
         {
             IRParam* originalParam;
             IRParam* clonedParam;
         };
-        while (ob)
+        HashSet<IRInst*> annotationOnlyInsts;
+        for (IRBlock* ob = originalValue->getFirstBlock(); ob; ob = ob->getNextBlock())
         {
+            if (pruneBranches && !plan.executed.contains(ob))
+            {
+                for (auto oi : ob->getChildren())
+                    walkLeftOutInst(static_cast<IRSpecContext*>(context), oi);
+            }
+            if (pruneBranches && !plan.referenced.contains(ob))
+                continue;
             ShortList<ParamCloneInfo> paramCloneInfos;
             SLANG_ASSERT(cb);
 
             builder->setInsertInto(cb);
+            if (pruneBranches && !plan.executed.contains(ob))
+            {
+                builder->emitUnreachable();
+                cb = cb->getNextBlock();
+                continue;
+            }
+            if (pruneAnnotations)
+            {
+                annotationOnlyInsts.clear();
+                collectAnnotationOnlyInsts(ob, annotationOnlyInsts);
+            }
             for (auto oi = ob->getFirstInst(); oi; oi = oi->getNextInst())
             {
                 if (oi->getOp() == kIROp_Param)
@@ -1007,6 +1715,15 @@ void cloneGlobalValueWithCodeCommon(
                     IRParam* clonedParam = builder->emitParam(nullptr);
                     registerClonedValue(context, clonedParam, oi);
                     paramCloneInfos.add({(IRParam*)oi, clonedParam});
+                }
+                else if (pruneAnnotations && annotationOnlyInsts.contains(oi))
+                {
+                    // Only auto-diff annotations need it (see `collectAnnotationOnlyInsts`).
+                }
+                else if (IRBlock** target =
+                             pruneBranches ? plan.foldedTerminators.tryGetValue(oi) : nullptr)
+                {
+                    builder->emitBranch(as<IRBlock>(findClonedValue(context, *target)));
                 }
                 else
                 {
@@ -1022,7 +1739,6 @@ void cloneGlobalValueWithCodeCommon(
                     (IRType*)cloneValue(context, param.originalParam->getFullType()));
                 cloneDecorations(context, param.clonedParam, param.originalParam);
             }
-            ob = ob->getNextBlock();
             cb = cb->getNextBlock();
         }
     }
