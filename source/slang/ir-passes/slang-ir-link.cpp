@@ -2310,7 +2310,8 @@ LinkedIR linkIR(CodeGenContext* codeGenContext)
     {
         if (sharedContext->useAutodiff)
             break;
-        sharedContext->useAutodiff = doesModuleUseAutodiff(irModule);
+        sharedContext->useAutodiff = irModule->_getOrCreateLinkingInfo()->usesAutodiff(
+            [&] { return doesModuleUseAutodiff(irModule); });
     }
 
     auto context = state->getContext();

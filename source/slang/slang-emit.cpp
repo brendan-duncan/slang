@@ -5052,7 +5052,7 @@ static SlangResult createArtifactFromIR(
         program->enumerateIRModules(
             [&](IRModule* irModule)
             {
-                for (auto globalInst : irModule->getModuleInst()->getChildren())
+                for (auto globalInst : irModule->_getOrCreateLinkingInfo()->getEmbeddedDownstreamIR())
                 {
                     if (auto inst = as<IREmbeddedDownstreamIR>(globalInst))
                     {

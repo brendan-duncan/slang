@@ -5251,6 +5251,8 @@ void ModuleLinkingInfo::_build(IRModule* module)
 
         if (as<IRGlobalParam>(inst))
             m_globalParams.add(inst);
+        if (as<IREmbeddedDownstreamIR>(inst))
+            m_embeddedDownstreamIR.add(inst);
 
         bool isHLSLExported = false;
         bool isKnownBuiltin = false;

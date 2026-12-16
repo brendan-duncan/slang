@@ -2132,6 +2132,22 @@ struct ModuleLinkingInfo : RefObject
         return m_globalHashedStringLiterals;
     }
 
+    /// Query the acceleration cache for module-scope embedded downstream IR.
+    /// The result is only valid while the module is unchanged from when this info was built.
+    ArrayView<IRInst*> getEmbeddedDownstreamIR() { return m_embeddedDownstreamIR.getArrayView(); }
+
+    /// Whether the module contains an auto-diff translation request anywhere in its inst tree,
+    /// computed by `compute` on the first query. Like the other caches it assumes the module is
+    /// unchanged since this info was built, which spares the final link a full walk of every
+    /// module per compile.
+    template<typename F>
+    bool usesAutodiff(F&& compute)
+    {
+        if (m_usesAutodiff < 0)
+            m_usesAutodiff = compute() ? 1 : 0;
+        return m_usesAutodiff != 0;
+    }
+
 private:
     void _build(IRModule* module);
 
@@ -2142,6 +2158,8 @@ private:
     List<IRInst*> m_hlslExports;
     List<IRInst*> m_globalParams;
     List<IRInst*> m_knownBuiltins;
+    List<IRInst*> m_embeddedDownstreamIR;
+    int m_usesAutodiff = -1;
 
     // Cached while walking global instructions with the linker caches above. Each module is
     // expected to contain at most one IRGlobalHashedStringLiterals instruction.
