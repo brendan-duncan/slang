@@ -10636,7 +10636,7 @@ matrix<T, N, M> dd$(xOrY)(matrix<T, N, M> p)
 __generic<T : __BuiltinFloatingPointType>
 __glsl_extension(GL_ARB_derivative_control)
 [__readNone]
-[require(glsl_hlsl_spirv_wgsl, fragmentprocessing_derivativecontrol)]
+[require(glsl_hlsl_metal_spirv_wgsl, fragmentprocessing_derivativecontrol)]
 T dd$(xOrY)_coarse(T p)
 {
     __requireComputeDerivative();
@@ -10644,6 +10644,8 @@ T dd$(xOrY)_coarse(T p)
     {
     case hlsl: __intrinsic_asm "dd$(xOrY)_coarse";
     case glsl: __intrinsic_asm "dFd$(xOrY)Coarse";
+    // Metal has one derivative (dfdx/dfdy) with no coarse/fine control; SPIRV-Cross maps OpDPd*Coarse to it too.
+    case metal: __intrinsic_asm "dfd$(xOrY)";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$T = OpDPd$(xOrY)Coarse $p};
     case wgsl:
         static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
@@ -10656,7 +10658,7 @@ T dd$(xOrY)_coarse(T p)
 __generic<T : __BuiltinFloatingPointType, let N : int>
 __glsl_extension(GL_ARB_derivative_control)
 [__readNone]
-[require(glsl_hlsl_spirv_wgsl, fragmentprocessing_derivativecontrol)]
+[require(glsl_hlsl_metal_spirv_wgsl, fragmentprocessing_derivativecontrol)]
 vector<T, N> dd$(xOrY)_coarse(vector<T, N> p)
 {
     __requireComputeDerivative();
@@ -10664,6 +10666,8 @@ vector<T, N> dd$(xOrY)_coarse(vector<T, N> p)
     {
     case hlsl: __intrinsic_asm "dd$(xOrY)_coarse";
     case glsl: __intrinsic_asm "dFd$(xOrY)Coarse";
+    // Metal has one derivative (dfdx/dfdy) with no coarse/fine control; SPIRV-Cross maps OpDPd*Coarse to it too.
+    case metal: __intrinsic_asm "dfd$(xOrY)";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$vector<T,N> = OpDPd$(xOrY)Coarse $p};
     case wgsl:
         static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
@@ -10675,7 +10679,7 @@ vector<T, N> dd$(xOrY)_coarse(vector<T, N> p)
 
 __generic<T : __BuiltinFloatingPointType, let N : int, let M : int>
 [__readNone]
-[require(glsl_hlsl_spirv_wgsl, fragmentprocessing_derivativecontrol)]
+[require(glsl_hlsl_metal_spirv_wgsl, fragmentprocessing_derivativecontrol)]
 matrix<T, N, M> dd$(xOrY)_coarse(matrix<T, N, M> p)
 {
     __requireComputeDerivative();
@@ -10696,7 +10700,7 @@ matrix<T, N, M> dd$(xOrY)_coarse(matrix<T, N, M> p)
 __generic<T : __BuiltinFloatingPointType>
 __glsl_extension(GL_ARB_derivative_control)
 [__readNone]
-[require(glsl_hlsl_spirv_wgsl, fragmentprocessing_derivativecontrol)]
+[require(glsl_hlsl_metal_spirv_wgsl, fragmentprocessing_derivativecontrol)]
 T dd$(xOrY)_fine(T p)
 {
     __requireComputeDerivative();
@@ -10704,6 +10708,8 @@ T dd$(xOrY)_fine(T p)
     {
     case hlsl: __intrinsic_asm "dd$(xOrY)_fine";
     case glsl: __intrinsic_asm "dFd$(xOrY)Fine";
+    // Metal has one derivative (dfdx/dfdy) with no coarse/fine control; SPIRV-Cross maps OpDPd*Fine to it too.
+    case metal: __intrinsic_asm "dfd$(xOrY)";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$T = OpDPd$(xOrY)Fine $p};
     case wgsl:
         static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
@@ -10716,7 +10722,7 @@ T dd$(xOrY)_fine(T p)
 __generic<T : __BuiltinFloatingPointType, let N : int>
 __glsl_extension(GL_ARB_derivative_control)
 [__readNone]
-[require(glsl_hlsl_spirv_wgsl, fragmentprocessing_derivativecontrol)]
+[require(glsl_hlsl_metal_spirv_wgsl, fragmentprocessing_derivativecontrol)]
 vector<T, N> dd$(xOrY)_fine(vector<T, N> p)
 {
     __requireComputeDerivative();
@@ -10724,6 +10730,8 @@ vector<T, N> dd$(xOrY)_fine(vector<T, N> p)
     {
     case hlsl: __intrinsic_asm "dd$(xOrY)_fine";
     case glsl: __intrinsic_asm "dFd$(xOrY)Fine";
+    // Metal has one derivative (dfdx/dfdy) with no coarse/fine control; SPIRV-Cross maps OpDPd*Fine to it too.
+    case metal: __intrinsic_asm "dfd$(xOrY)";
     case spirv: return spirv_asm {OpCapability DerivativeControl; result:$$vector<T,N> = OpDPd$(xOrY)Fine $p};
     case wgsl:
         static_assert(T is float || T is half, "WGSL derivatives support only f32 and f16 values");
@@ -10735,7 +10743,7 @@ vector<T, N> dd$(xOrY)_fine(vector<T, N> p)
 
 __generic<T : __BuiltinFloatingPointType, let N : int, let M : int>
 [__readNone]
-[require(glsl_hlsl_spirv_wgsl, fragmentprocessing_derivativecontrol)]
+[require(glsl_hlsl_metal_spirv_wgsl, fragmentprocessing_derivativecontrol)]
 matrix<T, N, M> dd$(xOrY)_fine(matrix<T, N, M> p)
 {
     __requireComputeDerivative();
