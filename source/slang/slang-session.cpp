@@ -2036,8 +2036,20 @@ RefPtr<Module> Linkage::_findOrImportModuleWithoutPolicy(
             // and *read* it, then we continue the search
             // using whatever other candidate file names are left.
             //
+            // A binary module is read as it is: through the source manager, it would become a
+            // source file whose content is decoded as text (a binary usually looks like UTF-16).
             ComPtr<ISlangBlob> fileContents;
-            if (SLANG_FAILED(includeSystem.loadFile(filePathInfo, fileContents)))
+            if (type == ModuleBlobType::IR)
+            {
+                if (SLANG_FAILED(getFileSystemExt()->loadFile(
+                        filePathInfo.foundPath.getBuffer(),
+                        fileContents.writeRef())) ||
+                    !fileContents)
+                {
+                    continue;
+                }
+            }
+            else if (SLANG_FAILED(includeSystem.loadFile(filePathInfo, fileContents)))
             {
                 continue;
             }
