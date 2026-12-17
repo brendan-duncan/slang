@@ -3210,7 +3210,15 @@ Result linkAndOptimizeIR(
         const bool folded = SLANG_PASS(foldConstantLogicalOps);
         // A call that passes a constant (`SampleNormal(uv, false)`) leaves the callee's branch on it live, with
         // the resources behind it, unless the constant replaces the parameter.
-        const bool propagated = SLANG_PASS(propagateConstantArguments);
+        // A constant passed down a chain of calls reaches one more level each time, so repeat
+        // until it stops: one round then carries it to the end of the chain.
+        bool propagated = SLANG_PASS(propagateConstantArguments);
+        if (propagated)
+        {
+            for (int i = 0; i < 8 && SLANG_PASS(propagateConstantArguments); i++)
+            {
+            }
+        }
         // Folding can remove the last read of a variable that is only written field by field.
         const bool writeOnly = SLANG_PASS(removeWriteOnlyLocalVars) | SLANG_PASS(removeDeadFieldStores);
         if (folded || propagated || writeOnly)
