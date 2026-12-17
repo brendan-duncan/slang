@@ -1288,10 +1288,12 @@ SlangResult CodeGenContext::compileSourceWithDownstream(
     auto program = getProgram();
 
     // Load embedded precompiled libraries from IR into library artifacts
+    // (The module's linking information lists them: a scan of every global inst of every module
+    // costs as much as the libraries are large, on every compile.)
     program->enumerateIRModules(
         [&](IRModule* irModule)
         {
-            for (auto globalInst : irModule->getModuleInst()->getChildren())
+            for (auto globalInst : irModule->_getOrCreateLinkingInfo()->getEmbeddedDownstreamIR())
             {
                 if (target == CodeGenTarget::DXILAssembly || target == CodeGenTarget::DXIL)
                 {
