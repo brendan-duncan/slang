@@ -19,6 +19,7 @@
 #include "slang/ir/slang-ir-util.h"
 #include "slang/ir/slang-ir.h"
 #include "slang/slang-mangle.h"
+#include "slang/slang-target.h"
 #include "slang/slang-rich-diagnostics.h"
 
 namespace Slang
@@ -4142,7 +4143,16 @@ struct IRResourceTypeLegalizationContext : IRTypeLegalizationContext
         // For resource type legalization, the "special" types
         // we are working with are resource types.
         //
-        return isResourceType(type);
+        if (isResourceType(type))
+            return true;
+
+        // A ray query cannot be a struct field on D3D or Khronos targets: SPIR-V and GLSL
+        // forbid it, and DXC allocates a ray query only for a `RayQuery` variable of its own,
+        // so the DXIL for a field traces an undefined query handle, which drivers reject.
+        //
+        auto targetReq = targetProgram->getTargetReq();
+        return (isD3DTarget(targetReq) || isKhronosTarget(targetReq)) &&
+               as<IRRayQueryType>(unwrapArray(type));
     }
 
     bool isSimpleType(IRType*) override { return false; }
