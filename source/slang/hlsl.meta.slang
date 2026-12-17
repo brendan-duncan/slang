@@ -11791,12 +11791,13 @@ float f16tof32(uint value)
     case cpp: __intrinsic_asm "f16tof32($0)";
     // `as_type<half>` alone is a `half`; widen it so the result is a `float` as declared.
     case metal: __intrinsic_asm "float(as_type<half>((ushort)($0)))";
+    // GLSL.std.450 rather than 16-bit types: those are compiled at 32 bits with
+    // -min-precision-as-32bit, and they need the Float16/Int16 capabilities.
     case spirv:
     {
         return spirv_asm {
-            %__lowBits = OpUConvert $$uint16_t $value;
-            %__half = OpBitcast $$half %__lowBits;
-            result:$$float = OpFConvert %__half
+            %__unpacked:$$float2 = OpExtInst glsl450 UnpackHalf2x16 $value;
+            result:$$float = OpCompositeExtract %__unpacked 0
         };
     }
     case wgsl: __intrinsic_asm "unpack2x16float($0).x";
@@ -11816,14 +11817,6 @@ vector<float, N> f16tof32(vector<uint, N> value)
     __target_switch
     {
     case hlsl: __intrinsic_asm "f16tof32";
-    case spirv:
-    {
-        return spirv_asm {
-            %__lowBits = OpUConvert $$vector<uint16_t,N> $value;
-            %__half = OpBitcast $$vector<half,N> %__lowBits;
-            result:$$vector<float,N> = OpFConvert %__half
-        };
-    }
     default:
         VECTOR_MAP_UNARY(float, N, f16tof32, value);
     }
@@ -11845,12 +11838,12 @@ uint f32tof16(float value)
     case cpp: __intrinsic_asm "f32tof16($0)";
     // `as_type<ushort>` alone is a `ushort`; widen it so the result is a `uint` as declared.
     case metal: __intrinsic_asm "uint(as_type<ushort>((half)($0)))";
+    // GLSL.std.450 rather than 16-bit types, as in f16tof32.
     case spirv:
     {
+        let packed = float2(value, 0.0);
         return spirv_asm {
-            %__half = OpFConvert $$half $value;
-            %__lowBits = OpBitcast $$uint16_t %__half;
-            result:$$uint = OpUConvert %__lowBits
+            result:$$uint = OpExtInst glsl450 PackHalf2x16 $packed
         };
     }
     case wgsl: __intrinsic_asm "pack2x16float(vec2f($0,0.0))";
@@ -11870,14 +11863,6 @@ vector<uint, N> f32tof16(vector<float, N> value)
     __target_switch
     {
     case hlsl: __intrinsic_asm "f32tof16";
-    case spirv:
-    {
-        return spirv_asm {
-            %__half = OpFConvert $$vector<half,N> $value;
-            %__lowBits = OpBitcast $$vector<uint16_t,N> %__half;
-            result:$$vector<uint,N> = OpUConvert %__lowBits
-        };
-    }
     default:
         VECTOR_MAP_UNARY(uint, N, f32tof16, value);
     }

@@ -2,7 +2,9 @@
 
 //TEST:SIMPLE(filecheck=SPIRV):-target spirv-assembly -entry main -stage fragment
 
-// SPIRV: OpBitcast
+// f16tof32 lowers to GLSL.std.450 UnpackHalf2x16, without 16-bit types.
+// SPIRV: UnpackHalf2x16
+// SPIRV-NOT: OpUConvert
 
 cbuffer C
 {
