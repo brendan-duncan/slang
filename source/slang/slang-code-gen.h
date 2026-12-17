@@ -100,6 +100,17 @@ struct RequiredLoweringPassSet
     bool classReferenceCheck;
 };
 
+/// The output cached in the folder that SLANG_OUTPUT_CACHE_DIR names under `key`, if any.
+ComPtr<IArtifact> findCachedOutputFile(const String& key, CodeGenTarget target);
+
+/// After `findCachedOutputFile` found nothing: when no other process is generating the output for
+/// `key`, claims it, so that others wait for it, and returns null with the claim's path in
+/// `outClaimPath`; when one is, waits for its output and returns it (null if none came).
+ComPtr<IArtifact> claimOrWaitForCachedOutputFile(
+    const String& key,
+    CodeGenTarget target,
+    String& outClaimPath);
+
 /// A context for code generation in the compiler back-end
 struct CodeGenContext
 {
@@ -133,6 +144,17 @@ public:
         // Whether the code is for the entry points listed alone (`getEntryPointCode`), not for
         // the whole program.
         bool isEntryPointResult = false;
+
+        // The output cache of a downstream compile (`emitWithDownstreamForEntryPoints`): whether
+        // it is in use, the key that linking computed for the program, and the artifact found
+        // under that key (returned instead of compiling, or compared with the compile's result).
+        bool outputCacheEnabled = false;
+        bool outputCacheVerify = false;
+        // The claim that this compile generates the output for its key (see
+        // `claimOrWaitForCachedOutputFile`), released once the output is in the folder or fails.
+        String outputCacheClaimPath;
+        String outputCacheKey;
+        ComPtr<IArtifact> outputCacheHit;
     };
 
     CodeGenContext(Shared* shared)

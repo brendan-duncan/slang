@@ -1,5 +1,11 @@
+#include <cstdio>
+#include <atomic>
+#include <chrono>
+#include <thread>
 // slang-code-gen.cpp
 #include "slang-code-gen.h"
+#include "core/slang-io.h"
+#include "core/slang-process.h"
 
 #include "compiler-core/slang-slice-allocator.h"
 #include "core/slang-type-convert-util.h"
@@ -13,6 +19,7 @@
 // TODO: The "artifact" system is a scourge.
 #include "compiler-core/slang-artifact-desc-util.h"
 #include "compiler-core/slang-artifact-impl.h"
+#include "compiler-core/slang-artifact-associated-impl.h"
 #include "compiler-core/slang-artifact-util.h"
 #include "slang-artifact-output-util.h"
 
@@ -413,9 +420,182 @@ SlangResult CodeGenContext::findDownstreamCompiler(
 /// Emits the entry points with the downstream compiler that matches the target format of this
 /// context. The source code for the compiler is the original source with pass-through, or the code
 /// that Slang emits for the default source target of the target format.
+// Output cache counters (see SLANG_OUTPUT_CACHE_STATS below).
+static std::atomic<int> s_outputCacheHits{0}, s_outputCacheMisses{0}, s_outputCacheMismatches{0};
+static std::atomic<int> s_outputCacheWaits{0}, s_outputCacheWaitHits{0};
+static std::atomic<int64_t> s_outputCacheWaitUs{0};
+// SLANG_OUTPUT_CACHE_STATS=<folder>: one file per process with the counts, rewritten as they change
+// (compiler processes may end without running exit handlers).
+static void writeOutputCacheStats()
+{
+    const char* dir = getenv("SLANG_OUTPUT_CACHE_STATS");
+    if (!dir)
+        return;
+    StringBuilder path;
+    path << dir << "/outputcache-" << (int64_t)Process::getId() << ".txt";
+    if (FILE* file = fopen(path.getBuffer(), "w"))
+    {
+        fprintf(file, "hits=%d misses=%d mismatches=%d waits=%d wait_hits=%d wait_ms=%.0f\n", s_outputCacheHits.load(), s_outputCacheMisses.load(), s_outputCacheMismatches.load(),
+            s_outputCacheWaits.load(), s_outputCacheWaitHits.load(), s_outputCacheWaitUs.load() / 1000.0);
+        fclose(file);
+    }
+}
+static void registerOutputCacheStats() {}
+
+// SLANG_OUTPUT_CACHE_DIR=<folder>: the output cache also reads and writes files there, so that the
+// processes of a build share it. A file holds the code and the metadata that a caller reads (the
+// used bindings); outputs with other metadata are not written.
+static const uint32_t kOutputCacheFileMagic = 0x31434F53; // "SOC1"
+
+static String getOutputCacheFilePath(const char* dir, const String& key)
+{
+    StringBuilder path;
+    path << dir << "/" << key << ".slang-output";
+    return path.produceString();
+}
+
+ComPtr<IArtifact> findCachedOutputFile(const String& key, CodeGenTarget target)
+{
+    const char* dir = getenv("SLANG_OUTPUT_CACHE_DIR");
+    if (!dir)
+        return nullptr;
+    FILE* file = fopen(getOutputCacheFilePath(dir, key).getBuffer(), "rb");
+    if (!file)
+        return nullptr;
+    ComPtr<IArtifact> result;
+    uint32_t magic = 0;
+    uint64_t codeSize = 0;
+    if (fread(&magic, sizeof(magic), 1, file) == 1 && magic == kOutputCacheFileMagic &&
+        fread(&codeSize, sizeof(codeSize), 1, file) == 1 && codeSize < (uint64_t(1) << 30))
+    {
+        List<uint8_t> code;
+        code.setCount((Index)codeSize);
+        uint32_t bindingCount = 0;
+        uint8_t usesBindlessResourceHeap = 0;
+        if (fread(code.getBuffer(), 1, (size_t)codeSize, file) == codeSize &&
+            fread(&bindingCount, sizeof(bindingCount), 1, file) == 1 && bindingCount < 65536)
+        {
+            ComPtr<IArtifactPostEmitMetadata> metadataPtr(new ArtifactPostEmitMetadata);
+            auto metadata = static_cast<ArtifactPostEmitMetadata*>(metadataPtr.get());
+            metadata->m_usedBindings.setCount(bindingCount);
+            if (fread(metadata->m_usedBindings.getBuffer(), sizeof(ShaderBindingRange), bindingCount, file) == bindingCount &&
+                fread(&usesBindlessResourceHeap, 1, 1, file) == 1)
+            {
+                metadata->m_usesBindlessResourceHeap = usesBindlessResourceHeap != 0;
+                auto artifact = ArtifactUtil::createArtifactForCompileTarget(asExternal(target));
+                artifact->addRepresentationUnknown(ListBlob::moveCreate(code));
+                ArtifactUtil::addAssociated(artifact, metadataPtr);
+                result = artifact;
+            }
+        }
+    }
+    fclose(file);
+    return result;
+}
+
+ComPtr<IArtifact> claimOrWaitForCachedOutputFile(
+    const String& key,
+    CodeGenTarget target,
+    String& outClaimPath)
+{
+    outClaimPath = String();
+    const char* dir = getenv("SLANG_OUTPUT_CACHE_DIR");
+    if (!dir)
+        return nullptr;
+    StringBuilder claimPath;
+    claimPath << getOutputCacheFilePath(dir, key) << ".claim";
+    if (FILE* file = fopen(claimPath.getBuffer(), "wbx"))
+    {
+        fclose(file);
+        // The process that held the claim before may have finished in the meantime.
+        if (auto artifact = findCachedOutputFile(key, target))
+        {
+            std::remove(claimPath.getBuffer());
+            return artifact;
+        }
+        outClaimPath = claimPath.produceString();
+        return nullptr;
+    }
+    // Another process generates it: wait while its claim stands, up to a limit (a process that
+    // stopped without releasing its claim).
+    s_outputCacheWaits++;
+    const auto start = std::chrono::steady_clock::now();
+    ComPtr<IArtifact> result;
+    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(10))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        result = findCachedOutputFile(key, target);
+        if (result)
+            break;
+        // Not opened: on Windows a file that another process has open cannot be deleted, and the
+        // claim would stay.
+        if (!File::exists(claimPath))
+        {
+            result = findCachedOutputFile(key, target);
+            break;
+        }
+    }
+    s_outputCacheWaitUs += std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+    if (result)
+        s_outputCacheWaitHits++;
+    return result;
+}
+
+static void addCachedOutputFile(const String& key, IArtifact* artifact)
+{
+    const char* dir = getenv("SLANG_OUTPUT_CACHE_DIR");
+    if (!dir)
+        return;
+    auto metadataInterface = findAssociatedRepresentation<IArtifactPostEmitMetadata>(artifact);
+    auto metadata = metadataInterface ? (ArtifactPostEmitMetadata*)metadataInterface->castAs(ArtifactPostEmitMetadata::getTypeGuid()) : nullptr;
+    if (!metadata || metadata->m_exportedFunctionMangledNames.getCount() ||
+        metadata->m_cooperativeMatrixTypes.getCount() || metadata->m_cooperativeMatrixCombinations.getCount() ||
+        metadata->m_cooperativeVectorTypes.getCount() || metadata->m_cooperativeVectorCombinations.getCount() ||
+        metadata->m_debugBuildIdentifier.getLength() || metadata->m_coverageEntries.getCount() ||
+        metadata->m_syntheticResources.getCount())
+        return;
+    ComPtr<ISlangBlob> code;
+    if (SLANG_FAILED(artifact->loadBlob(ArtifactKeep::Yes, code.writeRef())) || !code)
+        return;
+    const String path = getOutputCacheFilePath(dir, key);
+    StringBuilder tempPath;
+    tempPath << path << "." << (int64_t)Process::getId() << ".tmp";
+    FILE* file = fopen(tempPath.getBuffer(), "wb");
+    if (!file)
+        return;
+    const uint64_t codeSize = code->getBufferSize();
+    const uint32_t bindingCount = (uint32_t)metadata->m_usedBindings.getCount();
+    const uint8_t usesBindlessResourceHeap = metadata->m_usesBindlessResourceHeap ? 1 : 0;
+    bool ok = fwrite(&kOutputCacheFileMagic, sizeof(kOutputCacheFileMagic), 1, file) == 1 &&
+              fwrite(&codeSize, sizeof(codeSize), 1, file) == 1 &&
+              fwrite(code->getBufferPointer(), 1, (size_t)codeSize, file) == codeSize &&
+              fwrite(&bindingCount, sizeof(bindingCount), 1, file) == 1 &&
+              fwrite(metadata->m_usedBindings.getBuffer(), sizeof(ShaderBindingRange), bindingCount, file) == bindingCount &&
+              fwrite(&usesBindlessResourceHeap, 1, 1, file) == 1;
+    ok = fclose(file) == 0 && ok;
+    if (!ok || std::rename(tempPath.getBuffer(), path.getBuffer()) != 0)
+        std::remove(tempPath.getBuffer());
+}
+
 SlangResult CodeGenContext::emitWithDownstreamForEntryPoints(ComPtr<IArtifact>& outArtifact)
 {
     outArtifact.setNull();
+
+    // A claim taken during linking (see `claimOrWaitForCachedOutputFile`) is released on every
+    // return, after the output is in the cache folder.
+    m_shared->outputCacheClaimPath = String();
+    struct ClaimRelease
+    {
+        Shared* shared;
+        ~ClaimRelease()
+        {
+            if (shared->outputCacheClaimPath.getLength())
+                std::remove(shared->outputCacheClaimPath.getBuffer());
+            shared->outputCacheClaimPath = String();
+        }
+    } claimRelease{m_shared};
 
     auto target = getTargetFormat();
     CodeGenTarget sourceTarget = _getDefaultSourceForTarget(target);
@@ -522,15 +702,80 @@ SlangResult CodeGenContext::emitWithDownstreamForEntryPoints(ComPtr<IArtifact>& 
 
         sourceCodeGenContext.removeAvailableInDownstreamIR = true;
 
+        // Experimental: SLANG_OUTPUT_CACHE=1 reuses the binary output of an identical linked
+        // program; SLANG_OUTPUT_CACHE_VERIFY=1 compiles anyway and compares.
+        static const bool outputCache = getenv("SLANG_OUTPUT_CACHE") != nullptr;
+        static const bool outputCacheVerify = getenv("SLANG_OUTPUT_CACHE_VERIFY") != nullptr;
+        m_shared->outputCacheEnabled =
+            outputCache &&
+            getTargetProgram()->getOptionSet().getDebugInfoLevel() == DebugInfoLevel::None;
+        m_shared->outputCacheVerify = outputCacheVerify;
+        m_shared->outputCacheKey = String();
+        m_shared->outputCacheHit = nullptr;
+
         SLANG_RETURN_ON_FAIL(sourceCodeGenContext.emitEntryPointsSource(input.artifact));
+        registerOutputCacheStats();
+        if (m_shared->outputCacheHit && !m_shared->outputCacheVerify)
+        {
+            s_outputCacheHits++;
+            writeOutputCacheStats();
+            outArtifact = m_shared->outputCacheHit;
+            return SLANG_OK;
+        }
         sourceCodeGenContext.maybeDumpIntermediate(input.artifact);
 
         input.language = (SourceLanguage)TypeConvertUtil::getSourceLanguageFromTarget(
             (SlangCompileTarget)sourceTarget);
     }
 
-
-    return compileSourceWithDownstream(input, compilerType, compiler, outArtifact);
+    SLANG_RETURN_ON_FAIL(compileSourceWithDownstream(input, compilerType, compiler, outArtifact));
+    if (m_shared->outputCacheEnabled && m_shared->outputCacheKey.getLength())
+    {
+        auto& hits = s_outputCacheHits; auto& misses = s_outputCacheMisses; auto& mismatches = s_outputCacheMismatches;
+        if (m_shared->outputCacheHit)
+        {
+            hits++;
+            ComPtr<ISlangBlob> a, b;
+            m_shared->outputCacheHit->loadBlob(ArtifactKeep::Yes, a.writeRef());
+            outArtifact->loadBlob(ArtifactKeep::Yes, b.writeRef());
+            auto bindingsOf = [](IArtifact* artifact)
+            {
+                auto metadata = findAssociatedRepresentation<IArtifactPostEmitMetadata>(artifact);
+                return metadata ? metadata->getUsedBindingRanges() : Slice<ShaderBindingRange>();
+            };
+            auto bindingsA = bindingsOf(m_shared->outputCacheHit);
+            auto bindingsB = bindingsOf(outArtifact);
+            bool sameBindings = bindingsA.count == bindingsB.count;
+            for (Index i = 0; sameBindings && i < bindingsA.count; i++)
+                sameBindings = bindingsA[i].category == bindingsB[i].category &&
+                               bindingsA[i].spaceIndex == bindingsB[i].spaceIndex &&
+                               bindingsA[i].registerIndex == bindingsB[i].registerIndex &&
+                               bindingsA[i].registerCount == bindingsB[i].registerCount;
+            if (!a || !b || a->getBufferSize() != b->getBufferSize() || !sameBindings ||
+                memcmp(a->getBufferPointer(), b->getBufferPointer(), a->getBufferSize()) != 0)
+            {
+                mismatches++;
+                if (const char* dir = getenv("SLANG_OUTPUT_CACHE_STATS"))
+                {
+                    StringBuilder path;
+                    path << dir << "/mismatch-" << (int64_t)Process::getId() << ".txt";
+                    if (FILE* file = fopen(path.getBuffer(), "a"))
+                    {
+                        fprintf(file, "%s\n", m_shared->outputCacheKey.getBuffer());
+                        fclose(file);
+                    }
+                }
+            }
+        }
+        else
+        {
+            misses++;
+            getSession()->addCachedOutput(m_shared->outputCacheKey, outArtifact);
+            addCachedOutputFile(m_shared->outputCacheKey, outArtifact);
+        }
+        writeOutputCacheStats();
+    }
+    return SLANG_OK;
 }
 
 /// Compiles `input`, source code that is ready for a downstream compiler, to the target format of

@@ -356,6 +356,25 @@ public:
     // Backend compilation threads update and read these aggregate timing counters concurrently.
     std::mutex m_compileTimeMutex;
 
+    /// Binary outputs of code generation by the key of the linked program they were generated from
+    /// (see `computeOutputCacheKey`), shared by every session of this global session.
+    ComPtr<IArtifact> findCachedOutput(const String& key)
+    {
+        std::lock_guard<std::mutex> lock(m_outputCacheMutex);
+        if (auto found = m_outputCache.tryGetValue(key))
+            return *found;
+        return nullptr;
+    }
+    void addCachedOutput(const String& key, IArtifact* artifact)
+    {
+        std::lock_guard<std::mutex> lock(m_outputCacheMutex);
+        if (m_outputCache.getCount() < kMaxCachedOutputs)
+            m_outputCache[key] = ComPtr<IArtifact>(artifact);
+    }
+    static const Index kMaxCachedOutputs = 8192;
+    std::mutex m_outputCacheMutex;
+    Dictionary<String, ComPtr<IArtifact>> m_outputCache;
+
 private:
     struct BuiltinModuleInfo
     {

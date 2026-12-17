@@ -1,6 +1,12 @@
 // slang-emit.cpp
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <functional>
+#include <vector>
 #include "compiler-core/slang-artifact-associated-impl.h"
+#include "core/slang-crypto.h"
 #include "compiler-core/slang-artifact-desc-util.h"
 #include "compiler-core/slang-artifact-impl.h"
 #include "compiler-core/slang-artifact-util.h"
@@ -2269,6 +2275,372 @@ void removeWeakUseInsts(IRModule* module)
     }
 }
 
+// The key of a linked program for the output cache (`emitWithDownstreamForEntryPoints`): what the
+// generated code depends on, the linked IR module and the target's options. Linkage names and debug
+// information are left out: they name the module a program was linked from (Unity gives each variant a
+// module of its own), and they reach the output only as debug information, with which the cache is not
+// used. A string literal that only they use is left out with them.
+static bool isLeftOutOfOutputCacheKey(IRInst* inst)
+{
+    if (as<IRLinkageDecoration>(inst))
+        return true;
+    switch (inst->getOp())
+    {
+    case kIROp_DebugValue:
+    case kIROp_DebugDeclare:
+    case kIROp_DebugVar:
+    case kIROp_DebugLine:
+    case kIROp_DebugLocationDecoration:
+    case kIROp_DebugSource:
+    case kIROp_DebugInlinedAt:
+    case kIROp_DebugScope:
+    case kIROp_DebugNoScope:
+    case kIROp_DebugFunction:
+    case kIROp_DebugLexicalBlock:
+    case kIROp_DebugBuildIdentifier:
+    case kIROp_DebugCompilationUnit:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// A 128-bit hash of a stream of 64-bit words: two lanes of the XXH64 word step with different
+// seeds, then the XXH64 avalanche.
+struct OutputCacheKeyHasher
+{
+    static UInt64 rotl(UInt64 x, int r) { return (x << r) | (x >> (64 - r)); }
+    static constexpr UInt64 kP1 = 0x9E3779B185EBCA87ULL;
+    static constexpr UInt64 kP2 = 0xC2B2AE3D27D4EB4FULL;
+    static constexpr UInt64 kP3 = 0x165667B19E3779F9ULL;
+    static constexpr UInt64 kP4 = 0x85EBCA77C2B2AE63ULL;
+    static constexpr UInt64 kP5 = 0x27D4EB2F165667C5ULL;
+    UInt64 a = kP5 + 0x243F6A8885A308D3ULL;
+    UInt64 b = kP5 + 0x13198A2E03707344ULL;
+    UInt64 count = 0;
+    static UInt64 step(UInt64 h, UInt64 word)
+    {
+        UInt64 k = word * kP2;
+        k = rotl(k, 31) * kP1;
+        h ^= k;
+        return rotl(h, 27) * kP1 + kP4;
+    }
+    void add(UInt64 word)
+    {
+        a = step(a, word);
+        b = step(b, word ^ 0x5851F42D4C957F2DULL);
+        count++;
+    }
+    void add(UnownedStringSlice text)
+    {
+        add((UInt64)text.getLength());
+        UInt64 word = 0;
+        Index n = 0;
+        for (auto c : text)
+        {
+            word |= UInt64((unsigned char)c) << (8 * (n & 7));
+            if ((++n & 7) == 0)
+            {
+                add(word);
+                word = 0;
+            }
+        }
+        if (n & 7)
+            add(word);
+    }
+    static UInt64 avalanche(UInt64 h)
+    {
+        h ^= h >> 33;
+        h *= kP2;
+        h ^= h >> 29;
+        h *= kP3;
+        h ^= h >> 32;
+        return h;
+    }
+    String finalize()
+    {
+        StringBuilder text;
+        char buffer[40];
+        snprintf(buffer, sizeof(buffer), "%016llx%016llx", (unsigned long long)avalanche(a ^ count), (unsigned long long)avalanche(b + count));
+        text << buffer;
+        return text.produceString();
+    }
+};
+
+static String computeOutputCacheKey(CodeGenContext* codeGenContext, IRModule* module)
+{
+    // The options are hashed as linking does; the program after them, word by word.
+    DigestBuilder<SHA1> optionsBuilder;
+    optionsBuilder.append((int)codeGenContext->getTargetReq()->getTarget());
+    optionsBuilder.append((int)codeGenContext->getTargetFormat());
+    codeGenContext->getTargetProgram()->getOptionSet().buildHash(optionsBuilder);
+    for (auto index : codeGenContext->getEntryPointIndices())
+        optionsBuilder.append((Int64)index);
+    OutputCacheKeyHasher hasher;
+    hasher.add(optionsBuilder.finalize().toString().getUnownedSlice());
+
+    // Each inst's state here lives in its `scratchData`, under a tag of this call (anything else
+    // there is from another pass): whether it is left out, then its number.
+    static std::atomic<UInt64> s_tag{0};
+    UInt64 tag = (++s_tag & 0xFFFFF);
+    if (tag == 0)
+        tag = ++s_tag & 0xFFFFF;
+    const UInt64 kTagShift = 44;
+    const UInt64 kOutBit = UInt64(1) << 43;
+    const UInt64 kValueMask = kOutBit - 1;
+    auto stateOf = [&](IRInst* inst) -> UInt64
+    { return (inst->scratchData >> kTagShift) == tag ? inst->scratchData & (kOutBit | kValueMask) : 0; };
+    auto setValue = [&](IRInst* inst, UInt64 value)
+    { inst->scratchData = (tag << kTagShift) | (stateOf(inst) & kOutBit) | (value & kValueMask); };
+    auto leaveOut = [&](IRInst* inst)
+    { inst->scratchData = (tag << kTagShift) | kOutBit | (stateOf(inst) & kValueMask); };
+    auto isOut = [&](IRInst* inst)
+    { return (stateOf(inst) & kOutBit) || isLeftOutOfOutputCacheKey(inst); };
+
+    // Global insts that do not reach the output are left out too, so that programs that differ
+    // only in them share a key: a global constant that nothing uses (Unity exports each enabled
+    // keyword of a variant as one), a global parameter without ordinary data that only the layout
+    // refers to, and then every global inst whose uses all come from what is left out (the layouts
+    // of those parameters, and the literals of their offsets). A parameter with ordinary data
+    // stays: it may be packed with the others into one buffer, where its offset matters.
+    auto isInLeftOut = [&](IRInst* inst)
+    {
+        for (; inst; inst = inst->getParent())
+            if (isOut(inst))
+                return true;
+        return false;
+    };
+    auto isUsedOnlyByLeftOut = [&](IRInst* inst)
+    {
+        if (!inst->hasUses())
+            return false;
+        for (auto use = inst->firstUse; use; use = use->nextUse)
+            if (!isInLeftOut(use->getUser()))
+                return false;
+        return true;
+    };
+    for (auto inst : module->getGlobalInsts())
+    {
+        if (as<IRGlobalConstant>(inst) && !inst->hasUses())
+            leaveOut(inst);
+        else if (as<IRStringLit>(inst) && inst->hasUses())
+        {
+            // The name of the module that an entry point came from: Unity gives each variant a
+            // module of its own, and the name does not reach the output.
+            bool onlyModuleNameUses = true;
+            for (auto use = inst->firstUse; use && onlyModuleNameUses; use = use->nextUse)
+            {
+                auto entryPoint = as<IREntryPointDecoration>(use->getUser());
+                onlyModuleNameUses = entryPoint && entryPoint->getOperandCount() > 2 &&
+                                     use == entryPoint->getOperands() + 2;
+            }
+            if (onlyModuleNameUses)
+                leaveOut(inst);
+        }
+        else if (auto param = as<IRGlobalParam>(inst))
+        {
+            bool onlyLayoutUses = true;
+            for (auto use = param->firstUse; use && onlyLayoutUses; use = use->nextUse)
+                onlyLayoutUses = as<IRAttr>(use->getUser()) || as<IRLayout>(use->getUser());
+            auto layoutDecoration = param->findDecoration<IRLayoutDecoration>();
+            auto varLayout = layoutDecoration ? as<IRVarLayout>(layoutDecoration->getLayout()) : nullptr;
+            if (onlyLayoutUses && varLayout && !varLayout->usesResourceKind(LayoutResourceKind::Uniform))
+                leaveOut(param);
+        }
+    }
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        for (auto inst : module->getGlobalInsts())
+        {
+            if (isOut(inst))
+                continue;
+            if (isUsedOnlyByLeftOut(inst))
+            {
+                leaveOut(inst);
+                changed = true;
+            }
+            else if (auto fieldLayout = as<IRStructFieldLayoutAttr>(inst);
+                     fieldLayout && isInLeftOut(fieldLayout->getFieldKey()))
+            {
+                // The layout of a field or parameter that is left out (the registers of an
+                // unused texture, which shift with the textures declared before it).
+                leaveOut(inst);
+                changed = true;
+            }
+            else if (as<IRStructKey>(inst))
+            {
+                // A field key that, apart from what is left out, only struct layouts name is not a
+                // field of any struct that is emitted, so its layouts are left out with it.
+                bool onlyFieldLayoutUses = true;
+                for (auto use = inst->firstUse; use && onlyFieldLayoutUses; use = use->nextUse)
+                    onlyFieldLayoutUses =
+                        as<IRStructFieldLayoutAttr>(use->getUser()) || isInLeftOut(use->getUser());
+                if (onlyFieldLayoutUses)
+                {
+                    leaveOut(inst);
+                    for (auto use = inst->firstUse; use; use = use->nextUse)
+                        leaveOut(use->getUser());
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Number the insts in pre-order, then hash each by its opcode, parent, type, operands and
+    // value, naming insts by their numbers.
+    //
+    // The module's deduplicated insts (constants, types, layouts) are numbered in an order of
+    // their own, by their shape: the order in which linking happened to create them does not
+    // reach the output, and differs between programs that are otherwise the same. A shape names
+    // the other global insts by their positions.
+    auto isDeduplicated = [](IRInst* inst)
+    { return getIROpInfo(inst->getOp()).isHoistable() || as<IRConstant>(inst); };
+    auto moduleInst = module->getModuleInst();
+    List<IRInst*> children;
+    {
+        UInt64 globalIndex = 0;
+        for (auto inst : moduleInst->getDecorationsAndChildren())
+            if (!isDeduplicated(inst) && !isOut(inst))
+                setValue(inst, ++globalIndex);
+        auto mix = [](UInt64 h, UInt64 v) { return OutputCacheKeyHasher::step(h, v); };
+        Dictionary<IRInst*, UInt64> shapes;
+        std::function<UInt64(IRInst*)> shapeOf = [&](IRInst* inst) -> UInt64
+        {
+            if (!inst)
+                return 1;
+            if (isOut(inst))
+                return 2;
+            if (inst->getParent() != moduleInst || !isDeduplicated(inst))
+            {
+                UInt64 index = stateOf(inst) & kValueMask;
+                return index ? mix(3, index) : 4;
+            }
+            if (auto found = shapes.tryGetValue(inst))
+                return *found;
+            UInt64 h = mix(5, (UInt64)inst->getOp());
+            h = mix(h, shapeOf(inst->getFullType()));
+            for (UInt i = 0; i < inst->getOperandCount(); i++)
+            {
+                auto operand = inst->getOperand(i);
+                if (operand && isOut(operand))
+                    continue;
+                h = mix(h, shapeOf(operand));
+            }
+            if (auto intLit = as<IRIntLit>(inst))
+                h = mix(h, (UInt64)intLit->getValue());
+            else if (auto boolLit = as<IRBoolLit>(inst))
+                h = mix(h, boolLit->getValue() ? 1 : 0);
+            else if (auto floatLit = as<IRFloatLit>(inst))
+            {
+                double value = (double)floatLit->getValue();
+                UInt64 bits = 0;
+                memcpy(&bits, &value, sizeof(bits));
+                h = mix(h, bits);
+            }
+            else if (auto stringLit = as<IRStringLit>(inst))
+            {
+                OutputCacheKeyHasher text;
+                text.add(stringLit->getStringSlice());
+                h = mix(h, text.a);
+            }
+            shapes[inst] = h;
+            return h;
+        };
+        std::vector<std::pair<UInt64, Index>> deduplicated;
+        List<IRInst*> globals;
+        for (auto child : moduleInst->getDecorationsAndChildren())
+        {
+            if (isDeduplicated(child))
+            {
+                if (!isOut(child))
+                    deduplicated.push_back({shapeOf(child), globals.getCount()});
+            }
+            else
+                children.add(child);
+            globals.add(child);
+        }
+        std::sort(deduplicated.begin(), deduplicated.end());
+        for (auto& entry : deduplicated)
+            children.add(globals[entry.second]);
+    }
+
+    List<IRInst*> order;
+    List<IRInst*> stack;
+    setValue(moduleInst, 1);
+    order.add(moduleInst);
+    for (Index i = children.getCount() - 1; i >= 0; i--)
+        stack.add(children[i]);
+    while (stack.getCount())
+    {
+        auto inst = stack.getLast();
+        stack.removeLast();
+        if (isOut(inst))
+            continue;
+        order.add(inst);
+        setValue(inst, (UInt64)order.getCount());
+        // Push children last first, so that they come off the stack in order.
+        for (auto child = inst->getLastDecorationOrChild(); child; child = child->getPrevInst())
+            stack.add(child);
+    }
+    const UInt64 kNone = ~UInt64(0);
+    const UInt64 kLeftOut = ~UInt64(1);
+    auto idOf = [&](IRInst* inst) -> UInt64
+    {
+        if (!inst)
+            return kNone;
+        UInt64 state = stateOf(inst);
+        if (state & kOutBit)
+            return kLeftOut;
+        return (state & kValueMask) ? (state & kValueMask) - 1 : kLeftOut;
+    };
+    for (auto inst : order)
+    {
+        hasher.add((UInt64)inst->getOp());
+        hasher.add(idOf(inst->getParent()));
+        hasher.add(idOf(inst->getFullType()));
+        UInt64 keptOperands = 0;
+        for (UInt i = 0; i < inst->getOperandCount(); i++)
+        {
+            auto operand = inst->getOperand(i);
+            if (operand && isOut(operand))
+                continue;
+            hasher.add(idOf(operand));
+            keptOperands++;
+        }
+        hasher.add(keptOperands);
+        switch (inst->getOp())
+        {
+        case kIROp_IntLit:
+            hasher.add((UInt64)as<IRIntLit>(inst)->getValue());
+            break;
+        case kIROp_BoolLit:
+            hasher.add(as<IRBoolLit>(inst)->getValue() ? 1 : 0);
+            break;
+        case kIROp_FloatLit:
+            {
+                double value = (double)as<IRFloatLit>(inst)->getValue();
+                UInt64 bits = 0;
+                memcpy(&bits, &value, sizeof(bits));
+                hasher.add(bits);
+                break;
+            }
+        case kIROp_StringLit:
+            hasher.add(as<IRStringLit>(inst)->getStringSlice());
+            break;
+        case kIROp_PtrLit:
+            // A pointer value means nothing in another compile: the program is not cached.
+            if (as<IRPtrLit>(inst)->getValue())
+                return String();
+            break;
+        default:
+            // A literal without a value (`void`) is its opcode and type.
+            break;
+        }
+    }
+    return hasher.finalize();
+}
+
 Result linkAndOptimizeIR(
     CodeGenContext* codeGenContext,
     LinkingAndOptimizationOptions const& options,
@@ -2313,6 +2685,35 @@ Result linkAndOptimizeIR(
     //
     if (sink->getErrorCount() != 0)
         return SLANG_FAIL;
+
+    // An identical linked program compiled before: its output is reused (see
+    // `emitWithDownstreamForEntryPoints`), so there is nothing more to do here.
+    if (auto shared = codeGenContext->getShared(); shared->outputCacheEnabled)
+    {
+        shared->outputCacheKey = computeOutputCacheKey(codeGenContext, irModule);
+        if (shared->outputCacheKey.getLength())
+        {
+            shared->outputCacheHit =
+                codeGenContext->getSession()->findCachedOutput(shared->outputCacheKey);
+            if (!shared->outputCacheHit)
+            {
+                shared->outputCacheHit = findCachedOutputFile(
+                    shared->outputCacheKey,
+                    codeGenContext->getTargetReq()->getTarget());
+                if (!shared->outputCacheHit)
+                    shared->outputCacheHit = claimOrWaitForCachedOutputFile(
+                        shared->outputCacheKey,
+                        codeGenContext->getTargetReq()->getTarget(),
+                        shared->outputCacheClaimPath);
+                if (shared->outputCacheHit)
+                    codeGenContext->getSession()->addCachedOutput(
+                        shared->outputCacheKey,
+                        shared->outputCacheHit);
+            }
+            if (shared->outputCacheHit && !shared->outputCacheVerify)
+                return SLANG_OK;
+        }
+    }
 
     // Create the post-emit metadata object up-front so that IR passes
     // that need to record reportable data (e.g. `instrumentCoverage`'s
@@ -4612,6 +5013,8 @@ SlangResult CodeGenContext::emitEntryPointsSourceFromIR(ComPtr<IArtifact>& outAr
         }
 
         SLANG_RETURN_ON_FAIL(linkAndOptimizeIR(this, linkingAndOptimizationOptions, linkedIR));
+        if (getShared()->outputCacheHit && !getShared()->outputCacheVerify)
+            return SLANG_OK;
 
         auto irModule = linkedIR.module;
 
