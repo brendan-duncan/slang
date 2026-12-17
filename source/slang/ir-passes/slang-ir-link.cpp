@@ -3398,6 +3398,20 @@ LinkedIR linkIR(CodeGenContext* codeGenContext)
     bool shouldCopyGlobalParams =
         linkage->m_optionSet.getBoolOption(CompilerOptionName::PreserveParameters);
 
+    // The code of one entry point for a graphics target holds what the entry point uses: an
+    // exported function or constant that it does not use is not part of it, unless the target
+    // profile is a library. Such exports are linked where linked code uses them, not kept alive
+    // (Unity exports the keywords of each variant, which would otherwise all reach its output).
+    // The exports of a whole program, and those that CPU and CUDA targets need, are kept.
+    bool keepExports = true;
+    if (codeGenContext->getShared()->isEntryPointResult &&
+        (isD3DTarget(targetReq) || isKhronosTarget(targetReq) || isMetalTarget(targetReq) ||
+         isWGPUTarget(targetReq)))
+    {
+        const char* profileName = targetReq->getOptionSet().getProfile().getName();
+        keepExports = profileName && strncmp(profileName, "lib_", 4) == 0;
+    }
+
     HashSet<IRInst*> extraInstsToClone;
     auto cloneAndKeepAlive = [&](IRInst* inst)
     {
@@ -3418,8 +3432,11 @@ LinkedIR linkIR(CodeGenContext* codeGenContext)
         // We need to copy over exported symbols, any global parameters if preserve-params option
         // is set, and specific known builtins that must be present even when not referenced from
         // the entry-point clone graph.
-        for (auto inst : linkingInfo->getHLSLExports())
-            cloneAndKeepAlive(inst);
+        if (keepExports)
+        {
+            for (auto inst : linkingInfo->getHLSLExports())
+                cloneAndKeepAlive(inst);
+        }
 
         if (shouldCopyGlobalParams)
         {

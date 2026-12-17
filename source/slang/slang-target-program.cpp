@@ -87,6 +87,7 @@ IArtifact* TargetProgram::_createEntryPointResult(
     entryPointIndices.add(entryPointIndex);
 
     CodeGenContext::Shared sharedCodeGenContext(this, entryPointIndices, sink, endToEndReq);
+    sharedCodeGenContext.isEntryPointResult = true;
     CodeGenContext codeGenContext(&sharedCodeGenContext);
 
     ComPtr<IArtifact> artifact;

@@ -129,6 +129,10 @@ public:
         EntryPointIndices entryPointIndices;
         DiagnosticSink* sink = nullptr;
         EndToEndCompileRequest* endToEndReq = nullptr;
+
+        // Whether the code is for the entry points listed alone (`getEntryPointCode`), not for
+        // the whole program.
+        bool isEntryPointResult = false;
     };
 
     CodeGenContext(Shared* shared)
@@ -150,6 +154,7 @@ public:
 
     /// Get the diagnostic sink
     DiagnosticSink* getSink() { return m_shared->sink; }
+    Shared* getShared() { return m_shared; }
 
     TargetProgram* getTargetProgram() { return m_shared->targetProgram; }
 
