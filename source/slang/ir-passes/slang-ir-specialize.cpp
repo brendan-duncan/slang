@@ -1844,6 +1844,8 @@ struct SpecializationContext
         // We start out simple by putting the root instruction for the
         // module onto our work list.
         //
+        // Whether the last `specializeDynamicInsts` changed the module (none has run yet).
+        bool lastDynPassChanged = true;
         for (;;)
         {
             bool iterChanged = false;
@@ -1873,9 +1875,11 @@ struct SpecializationContext
             // link-time pruning a program with no specialization work would
             // otherwise never have its loops unrolled.
             eliminateDeadCode(module->getModuleInst());
-            peepholeOptimizeGlobalScope(targetProgram, this->module);
-            performMandatoryEarlyInlining(module);
-            applySparseConditionalConstantPropagation(this->module, targetProgram, this->sink);
+            // Whether a cleanup step other than dead-code elimination changed the code.
+            bool cleanupChangedCode = peepholeOptimizeGlobalScope(targetProgram, this->module);
+            cleanupChangedCode |= performMandatoryEarlyInlining(module);
+            cleanupChangedCode |=
+                applySparseConditionalConstantPropagation(this->module, targetProgram, this->sink);
             bool unrolledAnyLoop = false;
             unrollLoopsInModule(module, targetProgram, sink, &unrolledAnyLoop);
             if (unrolledAnyLoop)
@@ -1901,7 +1905,12 @@ struct SpecializationContext
             // Now we consider lower lookupWitnessMethod insts into dynamic dispatch calls,
             // which may open up more specialization opportunities.
             //
-            if (options.lowerWitnessLookups)
+            // The dynamic pass has new work only when this round changed the code it analyses (a
+            // specialization, an unrolled loop, or a cleanup step other than dead-code
+            // elimination, which only removes code), or when its own last run changed the module.
+            // Otherwise it would find nothing again.
+            if (options.lowerWitnessLookups &&
+                (iterChanged || cleanupChangedCode || lastDynPassChanged))
             {
                 bool dynPassChanged = specializeDynamicInsts(
                     module,
@@ -1913,6 +1922,7 @@ struct SpecializationContext
                 if (dynPassChanged)
                     eliminateDeadCode(module->getModuleInst());
 
+                lastDynPassChanged = dynPassChanged;
                 iterChanged |= dynPassChanged;
             }
 
@@ -1931,9 +1941,13 @@ struct SpecializationContext
         }
     }
 
+    // The insts whose children the current drain has queued (see `processSpecializationWorkList`).
+    HashSet<IRInst*> childrenQueued;
+
     bool processSpecializationWorkList()
     {
         bool hasSpecialization = false;
+        childrenQueued.clear();
 
         // Drain the context worklist so children and any users queued by a rewrite are handled by
         // the same traversal path in both full-module and on-demand specialization.
@@ -1973,6 +1987,14 @@ struct SpecializationContext
             // Recurse through the IR tree by pushing children in reverse order. The worklist is
             // LIFO, so this processes children in source order while still sharing the queue used
             // for rewrite follow-up users.
+            //
+            // An inst popped again in the same drain without changing has had its children queued
+            // already: a child that needs another visit is queued by the use walk of whatever it
+            // uses that changed, not through its parent.
+            if (!inst->getFirstDecorationOrChild())
+                continue;
+            if (!childrenQueued.add(inst) && !instChanged)
+                continue;
             for (auto child = inst->getLastDecorationOrChild(); child; child = child->getPrevInst())
             {
                 if (!isAnnotation(child))
