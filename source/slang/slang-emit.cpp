@@ -1291,6 +1291,58 @@ static void castBoolIndicesToInt(IRModule* module)
     }
 }
 
+// Replaces each call to a function whose body is only `return <constant>` with the constant.
+// Link-time switches have this form once linked
+// (`[ForceInline] export bool KW_IsEnabled() { return false; }`), and the code they disable is
+// otherwise linked, specialized and simplified before the first inlining folds it away. Run before
+// the first simplifyIR, which then folds the branches and removes what they reached. Entry points,
+// target intrinsics, `__intrinsic_asm` wrappers and [noinline] functions are left alone.
+// Returns whether any call was replaced.
+static bool foldConstantFunctionCalls(IRModule* module)
+{
+    bool changed = false;
+    List<IRCall*> calls;
+    for (auto inst : module->getGlobalInsts())
+    {
+        auto func = as<IRFunc>(inst);
+        if (!func || !func->getFirstBlock() || func->getFirstBlock() != func->getLastBlock())
+            continue;
+        if (func->findDecoration<IREntryPointDecoration>() ||
+            func->findDecoration<IRTargetIntrinsicDecoration>() ||
+            func->findDecoration<IRNoInlineDecoration>() || isIntrinsicAsmWrapper(func))
+            continue;
+        auto block = func->getFirstBlock();
+        auto ret = as<IRReturn>(block->getTerminator());
+        if (!ret || !as<IRConstant>(ret->getVal()))
+            continue;
+        bool onlyReturn = true;
+        for (auto child : block->getChildren())
+        {
+            if (child != ret && !as<IRParam>(child))
+            {
+                onlyReturn = false;
+                break;
+            }
+        }
+        if (!onlyReturn)
+            continue;
+        calls.clear();
+        for (auto use = func->firstUse; use; use = use->nextUse)
+        {
+            auto call = as<IRCall>(use->getUser());
+            if (call && call->getCallee() == func)
+                calls.add(call);
+        }
+        for (auto call : calls)
+        {
+            call->replaceUsesWith(ret->getVal());
+            call->removeAndDeallocate();
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 static bool markConstantFunctionsForceInline(IRModule* module)
 {
     bool marked = false;
@@ -2735,6 +2787,7 @@ Result linkAndOptimizeIR(
     deadCodeEliminationOptions.keepGlobalParamsAlive =
         targetProgram->getOptionSet().getBoolOption(CompilerOptionName::PreserveParameters);
 
+    SLANG_PASS(foldConstantFunctionCalls);
     SLANG_PASS(simplifyIR, targetProgram, defaultIRSimplificationOptions, sink);
 
     if (targetProgram->getOptionSet().getBoolOption(CompilerOptionName::ValidateUniformity))
