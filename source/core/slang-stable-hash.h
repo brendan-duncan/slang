@@ -38,10 +38,29 @@ In effect this means changing a 'Stable' algorithm will typically require doing 
 */
 inline StableHashCode64 getStableHashCode64(const char* buffer, size_t numChars)
 {
+    // hash = hash * 65599 + c for each char, that is `c + (hash << 6) + (hash << 16) - hash`.
+    // Eight chars are folded in at once, by powers of 65599, so that the multiplications do not
+    // wait on each other; the result is the same.
+    constexpr uint64_t p1 = 65599;
+    constexpr uint64_t p2 = p1 * p1;
+    constexpr uint64_t p3 = p2 * p1;
+    constexpr uint64_t p4 = p3 * p1;
+    constexpr uint64_t p5 = p4 * p1;
+    constexpr uint64_t p6 = p5 * p1;
+    constexpr uint64_t p7 = p6 * p1;
+    constexpr uint64_t p8 = p7 * p1;
     uint64_t hash = 0;
-    for (size_t i = 0; i < numChars; ++i)
+    size_t i = 0;
+    for (; i + 8 <= numChars; i += 8)
     {
-        hash = uint64_t(buffer[i]) + (hash << 6) + (hash << 16) - hash;
+        hash = hash * p8 + uint64_t(buffer[i]) * p7 + uint64_t(buffer[i + 1]) * p6 +
+               uint64_t(buffer[i + 2]) * p5 + uint64_t(buffer[i + 3]) * p4 +
+               uint64_t(buffer[i + 4]) * p3 + uint64_t(buffer[i + 5]) * p2 +
+               uint64_t(buffer[i + 6]) * p1 + uint64_t(buffer[i + 7]);
+    }
+    for (; i < numChars; ++i)
+    {
+        hash = uint64_t(buffer[i]) + hash * p1;
     }
     return StableHashCode64{hash};
 }
