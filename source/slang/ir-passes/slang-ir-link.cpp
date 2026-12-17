@@ -1452,6 +1452,9 @@ static LinkTimeValue evalLinkTimeGlobal(IRSpecContext* context, IRInst* original
     }
     else if (auto func = as<IRFunc>(def); func && func->getFirstBlock())
     {
+        // A [ForceInline] function (such as Unity's `[ForceInline] extern bool KW_IsEnabled()`)
+        // is inlined by the pipeline whether or not the constant-function rounds mark it, so its
+        // calls are folded as well.
         bool eligible = true;
         for (auto decor : func->getDecorations())
         {
@@ -1460,7 +1463,6 @@ static LinkTimeValue evalLinkTimeGlobal(IRSpecContext* context, IRInst* original
             case kIROp_EntryPointDecoration:
             case kIROp_TargetIntrinsicDecoration:
             case kIROp_NoInlineDecoration:
-            case kIROp_ForceInlineDecoration:
                 eligible = false;
                 break;
             default:
