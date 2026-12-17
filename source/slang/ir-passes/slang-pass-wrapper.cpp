@@ -55,7 +55,7 @@ static void dumpIRForPass(CodeGenContext* codeGenContext, IRModule* irModule, co
 void prePassHooks(CodeGenContext* codeGenContext, IRModule* irModule, const char* passName)
 {
     auto targetRequest = codeGenContext->getTargetReq();
-    auto targetCompilerOptions = targetRequest->getOptionSet();
+    auto& targetCompilerOptions = targetRequest->getOptionSet();
 
     // Check if we should dump IR before this pass
     if (shouldDumpPass(targetCompilerOptions, CompilerOptionName::DumpIRBefore, passName))
@@ -68,7 +68,7 @@ void prePassHooks(CodeGenContext* codeGenContext, IRModule* irModule, const char
 void postPassHooks(CodeGenContext* codeGenContext, IRModule* irModule, const char* passName)
 {
     auto targetRequest = codeGenContext->getTargetReq();
-    auto targetCompilerOptions = targetRequest->getOptionSet();
+    auto& targetCompilerOptions = targetRequest->getOptionSet();
 
     // Check if we should perform detailed IR validation
     if (targetCompilerOptions.getBoolOption(CompilerOptionName::ValidateIRDetailed))

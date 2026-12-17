@@ -2005,7 +2005,7 @@ static void insertMetalTextureFences(IRModule* module)
 // Add DenormPreserve and DenormFlushToZero decorations to all entry point functions
 static void addDenormalModeDecorations(IRModule* irModule, CodeGenContext* codeGenContext)
 {
-    auto optionSet = codeGenContext->getTargetProgram()->getOptionSet();
+    auto& optionSet = codeGenContext->getTargetProgram()->getOptionSet();
 
     // Only add decorations if we have floating point denormal handling mode options set
     auto denormalModeFp16 = optionSet.getDenormalModeFp16();
@@ -2239,7 +2239,7 @@ Result linkAndOptimizeIR(
     auto target = codeGenContext->getTargetFormat();
     auto targetRequest = codeGenContext->getTargetReq();
     auto targetProgram = codeGenContext->getTargetProgram();
-    auto targetCompilerOptions = targetRequest->getOptionSet();
+    auto& targetCompilerOptions = targetRequest->getOptionSet();
 
     // Get the artifact desc for the target
     const auto artifactDesc = ArtifactDescUtil::makeDescForCompileTarget(asExternal(target));
@@ -5000,7 +5000,7 @@ static SlangResult createArtifactFromIR(
     }
 
     auto targetRequest = codeGenContext->getTargetReq();
-    auto targetCompilerOptions = targetRequest->getOptionSet();
+    auto& targetCompilerOptions = targetRequest->getOptionSet();
 
 #if 0
     String optErr;
@@ -5243,7 +5243,7 @@ SlangResult emitSPIRVForEntryPointsDirectly(
 
 
     auto targetRequest = codeGenContext->getTargetReq();
-    auto targetCompilerOptions = targetRequest->getOptionSet();
+    auto& targetCompilerOptions = targetRequest->getOptionSet();
 
     // Create the artifact containing the main SPIRV data, and the debug SPIRV
     // data if requested by the command line arg -separate-debug-info.
