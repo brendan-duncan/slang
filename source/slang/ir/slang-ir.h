@@ -682,6 +682,12 @@ struct IRInst
     // upon entry.
     UInt64 scratchData = 0;
 
+    // Whether this instruction, or one below it, has changed (an operand set, an instruction
+    // inserted or removed) since a pass last called `IRModule::clearChangeMarks` on the global
+    // instruction that holds it. An attached instruction that is marked has a marked parent, up to
+    // that global instruction. See `IRModule::m_globalsChanged`.
+    bool m_changed = false;
+
     // The type of the result value of this instruction,
     // or `null` to indicate that the instruction has
     // no value.
@@ -2180,6 +2186,20 @@ public:
 
     SLANG_FORCE_INLINE Session* getSession() const { return m_session; }
     SLANG_FORCE_INLINE IRModuleInst* getModuleInst() const { return m_moduleInst; }
+
+    /// Change tracking between passes (see `IRInst::m_changed`). A global instruction with code (a
+    /// function, a generic) records its own changes. A change to, or below, any other attached
+    /// global instruction (a type, a global parameter) sets `m_globalsChanged`: such an
+    /// instruction may be read by any function. Adding or removing a whole global instruction is
+    /// not such a change: nothing that exists refers to a new one, and nothing that stays refers
+    /// to a removed one.
+    bool m_globalsChanged = true;
+    IRInst* m_globalBeingRemoved = nullptr;
+    /// The options (see `simplifyIR`) under which every unmarked function was last simplified until
+    /// it stopped changing; 0 when there is no such state.
+    UInt64 m_simplifiedWithOptions = 0;
+    /// Clears the marks of `globalInst` and of everything below it.
+    static void clearChangeMarks(IRInst* globalInst);
     SLANG_FORCE_INLINE MemoryArena& getMemoryArena() { return m_memoryArena; }
 
     /// With `-min-precision-as-32bit` every 16-bit type is compiled at 32 bits, so a `half`

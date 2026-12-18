@@ -157,8 +157,47 @@ void IRUse::debugValidate()
 #endif
 }
 
+// Records that `inst`, which is attached, has changed (see `IRInst::m_changed`).
+static void _markChanged(IRInst* inst)
+{
+    for (;;)
+    {
+        auto parent = inst->parent;
+        if (!parent)
+            return;
+        if (parent->m_op == kIROp_ModuleInst)
+        {
+            inst->m_changed = true;
+            if (!as<IRGlobalValueWithCode>(inst))
+            {
+                auto module = static_cast<IRModuleInst*>(parent)->module;
+                if (module && module->m_globalBeingRemoved != inst)
+                    module->m_globalsChanged = true;
+            }
+            return;
+        }
+        if (inst->m_changed)
+            return;
+        inst->m_changed = true;
+        inst = parent;
+    }
+}
+
+void IRModule::clearChangeMarks(IRInst* inst)
+{
+    inst->m_changed = false;
+    for (auto child = inst->getFirstDecorationOrChild(); child; child = child->getNextInst())
+    {
+        if (child->m_changed)
+            clearChangeMarks(child);
+    }
+}
+
 void IRUse::init(IRInst* u, IRInst* v)
 {
+    if (u && u->parent)
+        _markChanged(u);
+
     clear();
     user = u;
     usedValue = v;
@@ -9500,6 +9539,11 @@ void IRInst::_insertAt(IRInst* inPrev, IRInst* inNext, IRInst* inParent)
     this->next = inNext;
     this->parent = inParent;
 
+    if (inParent->m_op == kIROp_ModuleInst)
+        this->m_changed = true;
+    else
+        _markChanged(inParent);
+
 #if _DEBUG
     validateIRInstOperands(this);
 #endif
@@ -9586,6 +9630,9 @@ void IRInst::removeFromParent()
     prev = nullptr;
     next = nullptr;
     parent = nullptr;
+
+    if (oldParent->m_op != kIROp_ModuleInst)
+        _markChanged(oldParent);
 }
 
 void IRInst::removeArguments()
@@ -9613,6 +9660,26 @@ void IRInst::removeOperand(Index index)
 // and then destroy it (it had better have no uses, or descendants with uses!)
 void IRInst::removeAndDeallocate()
 {
+    // Taking a global instruction apart to remove it is not a change to the globals that stay.
+    IRModule* owningModule = nullptr;
+    if (parent && parent->m_op == kIROp_ModuleInst)
+    {
+        owningModule = static_cast<IRModuleInst*>(parent)->module;
+        if (owningModule && !owningModule->m_globalBeingRemoved)
+            owningModule->m_globalBeingRemoved = this;
+        else
+            owningModule = nullptr;
+    }
+    struct RemovalScope
+    {
+        IRModule* module;
+        ~RemovalScope()
+        {
+            if (module)
+                module->m_globalBeingRemoved = nullptr;
+        }
+    } removalScope = {owningModule};
+
     removeAndDeallocateAllDecorationsAndChildren();
 
     if (auto module = getModule())

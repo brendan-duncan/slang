@@ -167,6 +167,42 @@ void simplifyIR(
     List<IRInst*> markWorkList;
     bool allDirty = true;
 
+    // The functions that an earlier call simplified, with the same options, until they stopped
+    // changing, and that no pass has changed since (`IRInst::m_changed`), would be left unchanged
+    // again, for the reason given above: this call starts with the other functions, and with
+    // what a changed function affects.
+    UInt64 optionsKey = 1;
+    {
+        auto mix = [&](UInt64 v) { optionsKey = optionsKey * 0x9e3779b97f4a7c15ULL + v + 1; };
+        mix(options.cfgOptions.removeTrivialSingleIterationLoops);
+        mix(options.cfgOptions.removeSideEffectFreeLoops);
+        mix(options.deadCodeElimOptions.keepExportsAlive);
+        mix(options.deadCodeElimOptions.keepLayoutsAlive);
+        mix(options.deadCodeElimOptions.useFastAnalysis);
+        mix(options.deadCodeElimOptions.keepGlobalParamsAlive);
+        mix(options.minimalOptimization);
+        mix(options.removeRedundancy);
+        mix(options.hoistLoopInvariantInsts);
+        mix(options.splitStructVars);
+        mix((UInt64)(size_t)target);
+        const unsigned char* peepholeBytes = (const unsigned char*)&options.peepholeOptions;
+        for (size_t i = 0; i < sizeof(options.peepholeOptions); i++)
+            mix(peepholeBytes[i]);
+        if (optionsKey == 0)
+            optionsKey = 1;
+    }
+    if (module->m_simplifiedWithOptions == optionsKey && !module->m_globalsChanged &&
+        !options.removeRedundancy)
+    {
+        allDirty = false;
+        for (auto inst : module->getGlobalInsts())
+        {
+            if (inst->m_changed && as<IRGlobalValueWithCode>(inst))
+                markAffectedCodeDirty(inst, dirtyFuncs, markVisited, markWorkList);
+        }
+    }
+    module->m_simplifiedWithOptions = 0;
+
     while (changed && iterationCounter < kMaxIterations)
     {
         if (sink && sink->getErrorCount())
@@ -247,6 +283,18 @@ void simplifyIR(
         Swap(dirtyFuncs, nextDirtyFuncs);
         allDirty = false;
         iterationCounter++;
+    }
+    // Every function has stopped changing, unless the loop gave up. What the dead-code
+    // elimination below changes is marked again.
+    if (!changed && !(sink && sink->getErrorCount()))
+    {
+        for (auto inst : module->getGlobalInsts())
+        {
+            if (inst->m_changed)
+                IRModule::clearChangeMarks(inst);
+        }
+        module->m_globalsChanged = false;
+        module->m_simplifiedWithOptions = optionsKey;
     }
     eliminateDeadCode(module, options.deadCodeElimOptions);
 }
