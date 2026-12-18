@@ -10667,6 +10667,29 @@ top:
     }
 }
 
+/// Whether `decl` is a function that the front end left unchecked because nothing reached it
+/// (see `slang_setLazyFunctionRoots`).
+static bool isLazyDeferredFunc(IRGenContext* context, Decl* decl)
+{
+    auto moduleDecl = context->getMainModuleDecl();
+    auto module = moduleDecl ? moduleDecl->module : nullptr;
+    if (!module || !module->m_lazyDeferredFuncs.getCount())
+        return false;
+    if (module->m_lazyDeferredFuncs.contains(decl))
+        return true;
+    // The declarations of one function are lowered together, so a declaration without a body
+    // is left out along with the definition.
+    if (auto callableDecl = as<CallableDecl>(decl))
+    {
+        for (auto other = callableDecl->primaryDecl; other; other = other->nextDecl)
+        {
+            if (module->m_lazyDeferredFuncs.contains(other))
+                return true;
+        }
+    }
+    return false;
+}
+
 struct DeclLoweringVisitor : DeclVisitor<DeclLoweringVisitor, LoweredValInfo>
 {
     IRGenContext* context;
@@ -15187,6 +15210,12 @@ struct DeclLoweringVisitor : DeclVisitor<DeclLoweringVisitor, LoweredValInfo>
 
     LoweredValInfo visitFunctionDeclBase(FunctionDeclBase* decl)
     {
+        if (isLazyDeferredFunc(context, decl))
+        {
+            // The front end found no reference to this function, and so did not check its body.
+            SLANG_ABORT_COMPILATION("a function that was not checked is referenced");
+        }
+
         // A function declaration may have multiple, target-specific
         // overloads, and we need to emit an IR version of each of these.
 
@@ -15811,6 +15840,11 @@ static void lowerProgramEntryPointToIR(
 /// Ensure that `decl` and all relevant declarations under it get emitted.
 static void ensureAllDeclsRec(IRGenContext* context, Decl* decl)
 {
+    // A function that the front end left unchecked because nothing reached it
+    // (see `slang_setLazyFunctionRoots`).
+    if (isLazyDeferredFunc(context, decl))
+        return;
+
     ensureDecl(context, decl);
 
     // Note: We are checking here for aggregate type declarations, and

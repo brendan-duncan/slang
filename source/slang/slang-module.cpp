@@ -124,6 +124,14 @@ RefPtr<EntryPoint> Module::findAndCheckEntryPoint(
     if (auto existingEntryPoint = findEntryPointByName(name))
         return existingEntryPoint;
 
+    // A function that was left unchecked when the module was loaded (see
+    // `slang_setLazyFunctionRoots`) has no code to be an entry point with.
+    for (auto decl : m_lazyDeferredFuncs)
+    {
+        if (decl->getName() && decl->getName()->text.getUnownedSlice() == name)
+            return nullptr;
+    }
+
     SLANG_AST_BUILDER_RAII(m_astBuilder);
 
     // If the function hasn't been marked as [shader], then it won't be discovered

@@ -5873,6 +5873,138 @@ void discoverNamespaceDecls(List<NamespaceDecl*>& decls, Decl* parent)
     }
 }
 
+template<typename ProcessFunc, typename ParentDiagnosticFunc>
+void visitReferencedDecls(
+    SemanticsContext& context,
+    NodeBase* node,
+    SourceLoc initialLoc,
+    RequireCapabilityAttribute* maybeRequireCapability,
+    const ProcessFunc& processFunc,
+    const ParentDiagnosticFunc& parentDiagnosticFunc);
+
+/// Checks the definitions of a module whose functions are checked on demand (see
+/// `slang_setLazyFunctionRoots`): an ordinary function with a body, at the scope of the module or
+/// of a namespace and without attributes, is left at its signature until a definition that is
+/// checked refers to it.
+struct LazyDefinitionChecker
+{
+    SemanticsVisitor* visitor;
+    HashSet<Decl*>& deferred;
+    List<Decl*> workList;
+
+    static bool canDefer(FuncDecl* funcDecl)
+    {
+        if (!funcDecl->body)
+            return false;
+        for (auto modifier : funcDecl->modifiers)
+        {
+            if (as<AttributeBase>(modifier) || as<HLSLExportModifier>(modifier) ||
+                as<PublicModifier>(modifier) || as<ExternModifier>(modifier))
+                return false;
+        }
+        return true;
+    }
+
+    void collectDeferrable(Decl* decl, const HashSet<Name*>& roots)
+    {
+        if (auto funcDecl = as<FuncDecl>(decl))
+        {
+            if (canDefer(funcDecl) && !roots.contains(funcDecl->getName()))
+                deferred.add(funcDecl);
+        }
+        else if (as<ModuleDecl>(decl) || as<FileDecl>(decl) || as<NamespaceDecl>(decl))
+        {
+            auto containerDecl = as<ContainerDecl>(decl);
+            for (Index i = 0; i < containerDecl->getDirectMemberDeclCount(); ++i)
+                collectDeferrable(containerDecl->getDirectMemberDecl(i), roots);
+        }
+    }
+
+    void reachOne(Decl* decl)
+    {
+        if (deferred.contains(decl))
+        {
+            deferred.remove(decl);
+            workList.add(decl);
+        }
+    }
+
+    // A reference may name any declaration of a function that is declared more than once.
+    void reach(Decl* decl)
+    {
+        auto callableDecl = as<CallableDecl>(decl);
+        if (!callableDecl)
+            return;
+        reachOne(callableDecl);
+        for (auto other = callableDecl->primaryDecl; other; other = other->nextDecl)
+            reachOne(other);
+    }
+
+    void collectReferences(NodeBase* node, SourceLoc loc)
+    {
+        if (!node)
+            return;
+        visitReferencedDecls(
+            *visitor,
+            node,
+            loc,
+            nullptr,
+            [this](SyntaxNode* referenced, const CapabilitySetVal*, SourceLoc)
+            {
+                if (auto decl = as<Decl>(referenced))
+                    reach(decl);
+            },
+            [](DiagnosticCategory) {});
+    }
+
+    // As `SemanticsVisitor::ensureAllDeclsRec`, without the functions that nothing has reached.
+    void ensureRec(Decl* decl, DeclCheckState state)
+    {
+        if (deferred.contains(decl))
+            return;
+        visitor->ensureDecl(decl, state);
+        if (state == DeclCheckState::DefinitionChecked)
+        {
+            if (auto funcDecl = as<FunctionDeclBase>(decl))
+                collectReferences(funcDecl->body, funcDecl->loc);
+            else if (auto varDecl = as<VarDeclBase>(decl))
+                collectReferences(varDecl->initExpr, varDecl->loc);
+        }
+        if (auto containerDecl = as<ContainerDecl>(decl))
+        {
+            for (Index i = 0; i < containerDecl->getDirectMemberDeclCount(); ++i)
+            {
+                Decl* childDecl = containerDecl->getDirectMemberDecl(i);
+                if (as<ScopeDecl>(childDecl))
+                    continue;
+                ensureRec(childDecl, state);
+            }
+        }
+        if (auto genericDecl = as<GenericDecl>(decl))
+            ensureRec(genericDecl->inner, state);
+    }
+
+    void ensureModule(ModuleDecl* moduleDecl, DeclCheckState state)
+    {
+        ensureRec(moduleDecl, state);
+        while (workList.getCount())
+        {
+            auto decl = workList.getLast();
+            workList.removeLast();
+            ensureRec(decl, state);
+        }
+        // A function whose definition something else asked for is as good as reached.
+        List<Decl*> checked;
+        for (auto decl : deferred)
+        {
+            if (decl->isChecked(DeclCheckState::DefinitionChecked))
+                checked.add(decl);
+        }
+        for (auto decl : checked)
+            deferred.remove(decl);
+    }
+};
+
 void SemanticsDeclVisitorBase::checkModule(ModuleDecl* moduleDecl)
 {
     // When we are dealing with code from the core modules,
@@ -6069,6 +6201,18 @@ void SemanticsDeclVisitorBase::checkModule(ModuleDecl* moduleDecl)
             break;
     }
 
+    auto linkage = getLinkage();
+    const bool lazyDefinitions =
+        linkage->m_lazyModuleName && linkage->m_lazyModuleName == moduleDecl->getName();
+    HashSet<Decl*> noDeferredFuncs;
+    LazyDefinitionChecker lazyChecker = {
+        this,
+        lazyDefinitions ? moduleDecl->module->m_lazyDeferredFuncs : noDeferredFuncs};
+    if (lazyDefinitions)
+    {
+        lazyChecker.collectDeferrable(moduleDecl, linkage->m_lazyFunctionRoots);
+    }
+
     // With extensions taken care of, we can now check the remaining decls.
     for (auto s : states)
     {
@@ -6086,7 +6230,10 @@ void SemanticsDeclVisitorBase::checkModule(ModuleDecl* moduleDecl)
         // to the subset of declarations coming from a given source
         // file.
         //
-        ensureAllDeclsRec(moduleDecl, s);
+        if (lazyDefinitions && s >= DeclCheckState::DefinitionChecked)
+            lazyChecker.ensureModule(moduleDecl, s);
+        else
+            ensureAllDeclsRec(moduleDecl, s);
         ensureRegisteredSynthesizedDecls(s);
     }
 

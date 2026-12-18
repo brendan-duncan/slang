@@ -1433,6 +1433,31 @@ SLANG_EXTERN_C SLANG_API int slang_wasMacroQueried(slang::IModule* module, const
     return name && internalModule->wasMacroQueried(name) ? 1 : 0;
 }
 
+SLANG_EXTERN_C SLANG_API void slang_setLazyFunctionRoots(
+    slang::ISession* session,
+    const char* moduleName,
+    const char* rootNames)
+{
+    if (!session)
+        return;
+    auto linkage = static_cast<Slang::Linkage*>(session);
+    linkage->m_lazyModuleName = nullptr;
+    linkage->m_lazyFunctionRoots.clear();
+    if (!moduleName)
+        return;
+    linkage->m_lazyModuleName = linkage->getNamePool()->getName(Slang::String(moduleName));
+    Slang::List<Slang::UnownedStringSlice> names;
+    Slang::StringUtil::split(
+        Slang::UnownedStringSlice(rootNames ? rootNames : ""),
+        ',',
+        names);
+    for (auto name : names)
+    {
+        if (name.getLength())
+            linkage->m_lazyFunctionRoots.add(linkage->getNamePool()->getName(Slang::String(name)));
+    }
+}
+
 SLANG_EXTERN_C SLANG_API slang::IModule* slang_loadModuleFromIRBlob(
     slang::ISession* session,
     const char* moduleName,

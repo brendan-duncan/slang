@@ -508,6 +508,11 @@ private:
     // The macro names preprocessing this module's source tested.
     HashSet<Name*> m_queriedMacros;
 
+public:
+    /// The functions of this module that have no checked body and no IR, because the module was
+    /// loaded with `slang_setLazyFunctionRoots` and nothing reached them.
+    HashSet<Decl*> m_lazyDeferredFuncs;
+
     // Entry points that were defined in this module
     //
     // Note: the entry point defined in the module are *not*

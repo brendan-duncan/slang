@@ -104,6 +104,11 @@ public:
 
     CompilerOptionSet m_optionSet;
 
+    /// The name of a module about to be loaded from source whose functions are checked and lowered
+    /// on demand (see `slang_setLazyFunctionRoots`), and the names of the functions to start from.
+    Name* m_lazyModuleName = nullptr;
+    HashSet<Name*> m_lazyFunctionRoots;
+
     ISlangUnknown* getInterface(const Guid& guid);
 
     SLANG_NO_THROW slang::IGlobalSession* SLANG_MCALL getGlobalSession() override;

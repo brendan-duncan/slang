@@ -6164,6 +6164,17 @@ SLANG_EXTERN_C SLANG_API slang::IModule* slang_loadModuleFromSource(
  */
 SLANG_EXTERN_C SLANG_API int slang_wasMacroQueried(slang::IModule* module, const char* macroName);
 
+/** Makes the next load from source of the module named `moduleName` in `session` check the bodies
+of, and generate code for, only those of its ordinary functions that are reachable from the
+functions named in `rootNames` (separated by commas), from a function with an attribute, or from
+the rest of the module. A function it leaves out cannot be used as an entry point, and errors in
+its body are not reported. A null `moduleName` ends this.
+*/
+SLANG_EXTERN_C SLANG_API void slang_setLazyFunctionRoots(
+    slang::ISession* session,
+    const char* moduleName,
+    const char* rootNames);
+
 /** Load a module from IR data.
  * @param session The session to load the module into.
  * @param moduleName Name of the module to load.
