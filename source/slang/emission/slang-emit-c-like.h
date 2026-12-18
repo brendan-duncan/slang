@@ -857,6 +857,8 @@ protected:
 
     // Where source is written to
     SourceWriter* m_writer;
+    // The members of constant buffers emitted so far, by name (see emitStructDeclarationsBlock).
+    Dictionary<String, IRInst*> m_emittedBufferMemberNames;
 
     UInt m_uniqueIDCounter = 1;
     Dictionary<IRInst*, UInt> m_mapIRValueToID;

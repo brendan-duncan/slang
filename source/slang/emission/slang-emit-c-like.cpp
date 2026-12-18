@@ -4887,6 +4887,14 @@ void CLikeSourceEmitter::emitStructDeclarationsBlock(
     m_writer->emit("\n{\n");
     m_writer->indent();
 
+    // Unity's shader sources can declare one uniform twice (the library and an include it
+    // replaces both declare `unity_MatrixVP`), which is one uniform to Unity. With preserved
+    // parameter names the fields keep their source names here, so the second declaration of a
+    // name with the same type is left out: within one struct, and among the members of all
+    // constant buffers, which share the global scope.
+    Dictionary<String, IRInst*> namesInThisStruct;
+    _collectPreservedNames(structType->getModule());
+
     for (auto ff : structType->getFields())
     {
         auto fieldKey = ff->getKey();
@@ -4896,6 +4904,20 @@ void CLikeSourceEmitter::emitStructDeclarationsBlock(
         // have been introduced by legalization.
         if (as<IRVoidType>(fieldType))
             continue;
+
+        if (getSourceLanguage() == SourceLanguage::HLSL && m_preservedNameInsts.contains(fieldKey))
+        {
+            auto fieldName = getName(fieldKey);
+            auto& names = allowOffsetLayout ? m_emittedBufferMemberNames : namesInThisStruct;
+            IRInst* earlierType = nullptr;
+            if (names.tryGetValue(fieldName, earlierType))
+            {
+                if (earlierType == fieldType)
+                    continue;
+            }
+            else
+                names[fieldName] = fieldType;
+        }
 
         // Note: GLSL doesn't support interpolation modifiers on `struct` fields
         if (getSourceLanguage() != SourceLanguage::GLSL)
